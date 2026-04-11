@@ -1800,15 +1800,19 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
   const expanded = expandEllipsis(indices, a.ndim);
 
   // Split indices into simple slicing operations, and integer array indexing
-  let sliceIndices: string[] = [];
+  let isArrayIndex: string[] = [];
+  let sliceIndices: (string | number)[] = [];
   let arrayIndices: (ArrayStorage | ':')[] = [];
   for (const ind of expanded) {
     if (typeof ind === 'number') {
-      sliceIndices.push(ind.toString());
+      isArrayIndex.push(' ');
+      sliceIndices.push(ind);
     } else if (ind === 'newaxis') {
+      isArrayIndex.push(' ');
       sliceIndices.push(ind);
       arrayIndices.push(':');
     } else if (typeof ind === 'string') {
+      isArrayIndex.push(' ');
       const slice = parseSlice(ind);
       if (slice.isIndex) {
         sliceIndices.push(ind);
@@ -1817,9 +1821,11 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
         arrayIndices.push(':');
       }
     } else if (Array.isArray(ind)) {
+      isArrayIndex.push('Y');
       sliceIndices.push(':');
       arrayIndices.push(numberArrayToStorage(ind));
     } else {
+      isArrayIndex.push('Y');
       sliceIndices.push(':');
       arrayIndices.push(ind);
     }
@@ -1830,68 +1836,104 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
 
   // Now go on to do integer array indexing
 
-  // Transpose a so dimensions covered by indexing operations (I) are first and then the rest (R)
+  // numpy behaviour varies depending on whether the array indices are contiguous
+  // https://numpy.org/doc/stable/user/basics.indexing.html#combining-advanced-and-basic-indexing
+  // NB: Dask's vindex operation is similar, but always takes the discontiguous case.
+  let areArrayIndicesContiguous: boolean = !isArrayIndex.join('').trim().includes(' ');
+  areArrayIndicesContiguous = false;
+  const lrCutoff =
+    areArrayIndicesContiguous && arrayIndices.length > 0 ? isArrayIndex.indexOf('Y') : 0;
+
+  // Transpose so dimensions we have some ":" indices (L), then array indices (I) then more ":" indices (R)
+  // Order is otherwise preserved.
   let arrayIndexesFiltered: ArrayStorage[] = [];
-  let transposeI: number[] = [];
-  let transposeR: number[] = [];
-  let shapeR: number[] = [];
+  const transposeL: number[] = [];
+  const transposeI: number[] = [];
+  const transposeR: number[] = [];
+  const shapeL: number[] = [];
+  const shapeO: number[] = [];
+  const shapeR: number[] = [];
   for (let i = 0; i < a.ndim; i++) {
-    let ind = arrayIndices[i];
+    const ind = arrayIndices[i];
     if (ind instanceof ArrayStorage) {
       arrayIndexesFiltered.push(ind);
       transposeI.push(i);
+      shapeO.push(a.shape[i]!);
+    } else if (i < lrCutoff) {
+      transposeL.push(i);
+      shapeL.push(a.shape[i]!);
     } else {
       transposeR.push(i);
       shapeR.push(a.shape[i]!);
     }
   }
-  a = storageTranspose(a, [...transposeI, ...transposeR]);
+  a = storageTranspose(a, [...transposeL, ...transposeI, ...transposeR]);
+
+  // Now we've simplified the problem to mapping from an array of shape [...shapeL, ...shapeO, ...shapeR] to an array of shape [...shapeL, ...shapeI, ...shapeR]
+  // This will be implemented by a triple loop over l, i, r.
 
   // Broadcast the array indices
   arrayIndexesFiltered = broadcast_arrays(arrayIndexesFiltered);
   const shapeI: number[] =
     arrayIndexesFiltered.length > 0 ? Array.from(arrayIndexesFiltered[0]!.shape) : [];
+  const sizeL: number = shapeL.reduce((p, d) => p * d, 1);
   const sizeI: number = shapeI.reduce((p, d) => p * d, 1);
+  const sizeO: number = shapeO.reduce((p, d) => p * d, 1);
   const sizeR: number = shapeR.reduce((p, d) => p * d, 1);
+  const sizeIR: number = sizeI * sizeR;
+  const sizeOR: number = sizeO * sizeR;
 
   // Allocate output
-  const outputShape = [...shapeI, ...shapeR];
+  const outputShape = [...shapeL, ...shapeI, ...shapeR];
   const Constructor = getTypedArrayConstructor(a.dtype)!;
-  const outputSize = sizeI * sizeR;
+  const outputSize = sizeL * sizeI * sizeR;
   const physicalSize = isComplexDType(a.dtype) ? outputSize * 2 : outputSize;
   const outputData = new Constructor(physicalSize);
   const outputStorage = ArrayStorage.fromData(outputData, outputShape, a.dtype);
 
+  // Early exit if output is empty.
   if (outputSize === 0) return outputStorage;
 
-  const baseIndexR = shapeR.map((_) => 0);
   for (let i = 0; i < sizeI; i++) {
-    const indexI = arrayIndexesFiltered.map((ind) => ind.iget(i) as number);
+    const indexO = arrayIndexesFiltered.map((ind) => ind.iget(i) as number);
 
     // Validate and handle negative integers
-    for (let j = 0; j < indexI.length; j++) {
-      let index = indexI[j]!;
-      if (index < 0) index = indexI[j] = a.shape[j]! + index;
-      if (index < 0 || index >= a.shape[j]!) {
-        throw new Error(`index ${index} is out of bounds for axis with size ${a.shape[j]!}`);
+    for (let j = 0; j < indexO.length; j++) {
+      let index = indexO[j]!;
+      if (index < 0) index = indexO[j] = shapeO[j]! + index;
+      if (index < 0 || index >= shapeO[j]!) {
+        throw new Error(`index ${index} is out of bounds for axis with size ${shapeO[j]!}`);
       }
     }
 
     // Convert to linear index
-    const index = [...indexI, ...baseIndexR];
-    const linear = multiIndexToLinear(index, a.shape);
+    const linearO = multiIndexToLinear(indexO, shapeO) * sizeR;
+    const linearI = i * sizeR;
 
-    // Copy slice(a, ...indexI) to outputStorage[i]
+    // TODO: This could probably be more efficient if instead of relying on a.iget,
+    // we directly computed the buffer index.
+
+    // Copy a[...l, ...indexO, ...r] to outputStorage[...l, ...i, ...r]
+    // We know outputStorage is row-major, which simplifies things.
     if (isComplexDType(a.dtype)) {
-      for (let j = 0; j < sizeR; j++) {
-        const value = a.iget(linear + j) as Complex;
-        const physicalIndex = (i * sizeR + j) * 2;
-        outputStorage.data[physicalIndex] = value.re;
-        outputStorage.data[physicalIndex + 1] = value.im;
+      for (let l = 0; l < sizeL; l++) {
+        const x1 = l * sizeIR + linearI;
+        const x2 = l * sizeOR + linearO;
+        for (let r = 0; r < sizeR; r++) {
+          const value = a.iget(x2 + r) as Complex;
+          const bufferIndex = x1 + r;
+          const physicalIndex = bufferIndex * 2;
+          outputStorage.data[physicalIndex] = value.re;
+          outputStorage.data[physicalIndex + 1] = value.im;
+        }
       }
     } else {
-      for (let j = 0; j < sizeR; j++) {
-        outputStorage.data[i * sizeR + j] = a.iget(linear + j) as number | bigint;
+      for (let l = 0; l < sizeL; l++) {
+        const x1 = l * sizeIR + linearI;
+        const x2 = l * sizeOR + linearO;
+        for (let r = 0; r < sizeR; r++) {
+          outputStorage.data[x1 + r] = a.iget(x2 + r) as number | bigint;
+        }
       }
     }
   }
