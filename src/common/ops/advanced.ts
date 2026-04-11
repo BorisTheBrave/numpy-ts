@@ -1839,8 +1839,7 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
   // numpy behaviour varies depending on whether the array indices are contiguous
   // https://numpy.org/doc/stable/user/basics.indexing.html#combining-advanced-and-basic-indexing
   // NB: Dask's vindex operation is similar, but always takes the discontiguous case.
-  let areArrayIndicesContiguous: boolean = !isArrayIndex.join('').trim().includes(' ');
-  areArrayIndicesContiguous = false;
+  const areArrayIndicesContiguous: boolean = !isArrayIndex.join('').trim().includes(' ');
   const lrCutoff =
     areArrayIndicesContiguous && arrayIndices.length > 0 ? isArrayIndex.indexOf('Y') : 0;
 
