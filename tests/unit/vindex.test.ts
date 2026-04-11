@@ -146,7 +146,7 @@ describe('vindex', () => {
   // ========================================
   // Mixed advanced + slice
   // ========================================
-  describe('mixiing advanced and slice indices', () => {
+  describe('mixing advanced and slice indices', () => {
     it('contiguous array indices are processed in place', () => {
       const a = arange(30).reshape(5, 2, 3);
       const idx = array([0, 1, 0]);
