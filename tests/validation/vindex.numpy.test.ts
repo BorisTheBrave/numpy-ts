@@ -7,7 +7,7 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { arange, vindex, array } from '../../src';
-import { runNumPy, arraysClose, checkNumPyAvailable, getPythonInfo } from './numpy-oracle';
+import { runNumPyBatch, arraysClose, checkNumPyAvailable, getPythonInfo } from './numpy-oracle';
 
 describe('NumPy Validation: vindex (mixed advanced + slice)', () => {
   beforeAll(() => {
@@ -24,7 +24,7 @@ describe('NumPy Validation: vindex (mixed advanced + slice)', () => {
     }
 
     const info = getPythonInfo();
-    console.log(`\n  ✓ Using Python ${info.python} with NumPy ${info.numpy} (${info.command})\n`);
+    console.log(`\n  Using Python ${info.python} with NumPy ${info.numpy} (${info.command})\n`);
   });
 
   it('contiguous array indices are processed in place', () => {
@@ -32,14 +32,27 @@ describe('NumPy Validation: vindex (mixed advanced + slice)', () => {
     const idx = array([0, 1, 0]);
     const result = vindex(a, ':', idx, ':');
 
-    const npResult = runNumPy(`
+    const np = runNumPyBatch({
+      values: `
 a = np.arange(30).reshape(5, 2, 3)
 idx = np.array([0, 1, 0])
 result = a[:, idx, :]
-`);
+`,
+      strides: `
+a = np.arange(30).reshape(5, 2, 3)
+idx = np.array([0, 1, 0])
+r = a[:, idx, :]
+result = np.array([s // r.itemsize for s in r.strides])
+`,
+    });
 
-    expect(result.shape).toEqual(npResult.shape);
-    expect(arraysClose(result.toArray(), npResult.value)).toBe(true);
+    const npValues = np.get('values')!;
+    const npStrides = np.get('strides')!;
+
+    expect(result.shape).toEqual(npValues.shape);
+    expect([...result.strides]).toEqual(npStrides.value);
+    expect(arraysClose(result.toArray(), npValues.value)).toBe(true);
+    expect(result.storage.offset).toBe(0);
   });
 
   it('discontiguous array indices are moved to front', () => {
@@ -48,14 +61,28 @@ result = a[:, idx, :]
     const idx2 = array([0]);
     const result = vindex(a, ':', idx1, ':', idx2);
 
-    const npResult = runNumPy(`
+    const np = runNumPyBatch({
+      values: `
 a = np.arange(210).reshape(7, 5, 2, 3)
 idx1 = np.array([0])
 idx2 = np.array([0])
 result = a[:, idx1, :, idx2]
-`);
+`,
+      strides: `
+a = np.arange(210).reshape(7, 5, 2, 3)
+idx1 = np.array([0])
+idx2 = np.array([0])
+r = a[:, idx1, :, idx2]
+result = np.array([s // r.itemsize for s in r.strides])
+`,
+    });
 
-    expect(result.shape).toEqual(npResult.shape);
-    expect(arraysClose(result.toArray(), npResult.value)).toBe(true);
+    const npValues = np.get('values')!;
+    const npStrides = np.get('strides')!;
+
+    expect(result.shape).toEqual(npValues.shape);
+    expect([...result.strides]).toEqual(npStrides.value);
+    expect(arraysClose(result.toArray(), npValues.value)).toBe(true);
+    expect(result.storage.offset).toBe(0);
   });
 });

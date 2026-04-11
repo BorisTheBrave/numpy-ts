@@ -1801,6 +1801,8 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
 
   // Split indices into simple slicing operations, and integer array indexing
   let isArrayIndex: string[] = [];
+  let lCount = 0;
+  let iCount = 0;
   let sliceIndices: (string | number)[] = [];
   let arrayIndices: (ArrayStorage | ':')[] = [];
   for (const ind of expanded) {
@@ -1811,6 +1813,7 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
       isArrayIndex.push(' ');
       sliceIndices.push(ind);
       arrayIndices.push(':');
+      if (iCount === 0) lCount++;
     } else if (typeof ind === 'string') {
       isArrayIndex.push(' ');
       const slice = parseSlice(ind);
@@ -1819,15 +1822,18 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
       } else {
         sliceIndices.push(ind);
         arrayIndices.push(':');
+        if (iCount === 0) lCount++;
       }
     } else if (Array.isArray(ind)) {
       isArrayIndex.push('Y');
       sliceIndices.push(':');
       arrayIndices.push(numberArrayToStorage(ind));
+      iCount++;
     } else {
       isArrayIndex.push('Y');
       sliceIndices.push(':');
       arrayIndices.push(ind);
+      iCount++;
     }
   }
 
@@ -1836,20 +1842,11 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
 
   // Now go on to do integer array indexing
 
-  // numpy behaviour varies depending on whether the array indices are contiguous
-  // https://numpy.org/doc/stable/user/basics.indexing.html#combining-advanced-and-basic-indexing
-  // NB: Dask's vindex operation is similar, but always takes the discontiguous case.
-  const areArrayIndicesContiguous: boolean = !isArrayIndex.join('').trim().includes(' ');
-  const lrCutoff =
-    areArrayIndicesContiguous && arrayIndices.length > 0 ? isArrayIndex.indexOf('Y') : 0;
-
-  // Transpose so dimensions we have some ":" indices (L), then array indices (I) then more ":" indices (R)
+  // Transpose so dimensions we have array indices (I) then ":" indices (R)
   // Order is otherwise preserved.
   let arrayIndexesFiltered: ArrayStorage[] = [];
-  const transposeL: number[] = [];
   const transposeI: number[] = [];
   const transposeR: number[] = [];
-  const shapeL: number[] = [];
   const shapeO: number[] = [];
   const shapeR: number[] = [];
   for (let i = 0; i < a.ndim; i++) {
@@ -1858,84 +1855,92 @@ export function vindex(a: ArrayStorage, ...indices: StorageIndex[]): ArrayStorag
       arrayIndexesFiltered.push(ind);
       transposeI.push(i);
       shapeO.push(a.shape[i]!);
-    } else if (i < lrCutoff) {
-      transposeL.push(i);
-      shapeL.push(a.shape[i]!);
     } else {
       transposeR.push(i);
       shapeR.push(a.shape[i]!);
     }
   }
-  a = storageTranspose(a, [...transposeL, ...transposeI, ...transposeR]);
+  a = storageTranspose(a, [...transposeI, ...transposeR]);
 
-  // Now we've simplified the problem to mapping from an array of shape [...shapeL, ...shapeO, ...shapeR] to an array of shape [...shapeL, ...shapeI, ...shapeR]
-  // This will be implemented by a triple loop over l, i, r.
+  // Now we've simplified the problem to mapping from an array of shape [...shapeO, ...shapeR] to an array of shape [...shapeI, ...shapeR]
+  // This will be implemented by a double loop over i, r.
 
   // Broadcast the array indices
   arrayIndexesFiltered = broadcast_arrays(arrayIndexesFiltered);
   const shapeI: number[] =
     arrayIndexesFiltered.length > 0 ? Array.from(arrayIndexesFiltered[0]!.shape) : [];
-  const sizeL: number = shapeL.reduce((p, d) => p * d, 1);
   const sizeI: number = shapeI.reduce((p, d) => p * d, 1);
-  const sizeO: number = shapeO.reduce((p, d) => p * d, 1);
   const sizeR: number = shapeR.reduce((p, d) => p * d, 1);
-  const sizeIR: number = sizeI * sizeR;
-  const sizeOR: number = sizeO * sizeR;
 
   // Allocate output
-  const outputShape = [...shapeL, ...shapeI, ...shapeR];
+  const outputShape = [...shapeI, ...shapeR];
   const Constructor = getTypedArrayConstructor(a.dtype)!;
-  const outputSize = sizeL * sizeI * sizeR;
+  const outputSize = sizeI * sizeR;
   const physicalSize = isComplexDType(a.dtype) ? outputSize * 2 : outputSize;
   const outputData = new Constructor(physicalSize);
   const outputStorage = ArrayStorage.fromData(outputData, outputShape, a.dtype);
 
-  // Early exit if output is empty.
-  if (outputSize === 0) return outputStorage;
+  // Skip copying if output is empty.
+  if (outputSize !== 0) {
+    for (let i = 0; i < sizeI; i++) {
+      const indexO = arrayIndexesFiltered.map((ind) => ind.iget(i) as number);
 
-  for (let i = 0; i < sizeI; i++) {
-    const indexO = arrayIndexesFiltered.map((ind) => ind.iget(i) as number);
-
-    // Validate and handle negative integers
-    for (let j = 0; j < indexO.length; j++) {
-      let index = indexO[j]!;
-      if (index < 0) index = indexO[j] = shapeO[j]! + index;
-      if (index < 0 || index >= shapeO[j]!) {
-        throw new Error(`index ${index} is out of bounds for axis with size ${shapeO[j]!}`);
+      // Validate and handle negative integers
+      for (let j = 0; j < indexO.length; j++) {
+        let index = indexO[j]!;
+        if (index < 0) index = indexO[j] = shapeO[j]! + index;
+        if (index < 0 || index >= shapeO[j]!) {
+          throw new Error(`index ${index} is out of bounds for axis with size ${shapeO[j]!}`);
+        }
       }
-    }
 
-    // Convert to linear index
-    const linearO = multiIndexToLinear(indexO, shapeO) * sizeR;
-    const linearI = i * sizeR;
+      // Convert to linear index
+      const linearO = multiIndexToLinear(indexO, shapeO) * sizeR;
+      const linearI = i * sizeR;
 
-    // TODO: This could probably be more efficient if instead of relying on a.iget,
-    // we directly computed the buffer index.
+      // TODO: This could probably be more efficient if instead of relying on a.iget,
+      // we directly computed the buffer index.
 
-    // Copy a[...l, ...indexO, ...r] to outputStorage[...l, ...i, ...r]
-    // We know outputStorage is row-major, which simplifies things.
-    if (isComplexDType(a.dtype)) {
-      for (let l = 0; l < sizeL; l++) {
-        const x1 = l * sizeIR + linearI;
-        const x2 = l * sizeOR + linearO;
+      // Copy a[...indexO, ...r] to outputStorage[...i, ...r]
+      // We know outputStorage is row-major, which simplifies things.
+      if (isComplexDType(a.dtype)) {
         for (let r = 0; r < sizeR; r++) {
-          const value = a.iget(x2 + r) as Complex;
-          const bufferIndex = x1 + r;
+          const value = a.iget(linearO + r) as Complex;
+          const bufferIndex = linearI + r;
           const physicalIndex = bufferIndex * 2;
           outputStorage.data[physicalIndex] = value.re;
           outputStorage.data[physicalIndex + 1] = value.im;
         }
-      }
-    } else {
-      for (let l = 0; l < sizeL; l++) {
-        const x1 = l * sizeIR + linearI;
-        const x2 = l * sizeOR + linearO;
+      } else {
         for (let r = 0; r < sizeR; r++) {
-          outputStorage.data[x1 + r] = a.iget(x2 + r) as number | bigint;
+          outputStorage.data[linearI + r] = a.iget(linearO + r) as number | bigint;
         }
       }
     }
   }
 
-  return outputStorage;
+  // Final transpose to restore ideal order
+  // numpy behaviour varies depending on whether the array indices are contiguous
+  // https://numpy.org/doc/stable/user/basics.indexing.html#combining-advanced-and-basic-indexing
+  // NB: Dask's vindex implementation skips this step.
+  const areArrayIndicesContiguous: boolean = !isArrayIndex.join('').trim().includes(' ');
+
+  if (areArrayIndicesContiguous && shapeI.length > 0) {
+    const iCount = shapeI.length;
+    const rCount = shapeR.length;
+    const transpose: number[] = [];
+    for (let j = 0; j < lCount; j++) {
+      transpose.push(j + iCount);
+    }
+    for (let j = 0; j < iCount; j++) {
+      transpose.push(j);
+    }
+    for (let j = lCount; j < rCount; j++) {
+      transpose.push(j + iCount);
+    }
+
+    return storageTranspose(outputStorage, transpose);
+  } else {
+    return outputStorage;
+  }
 }
