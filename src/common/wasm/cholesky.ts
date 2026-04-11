@@ -6,8 +6,9 @@
  */
 
 import { cholesky_f64, cholesky_f32 } from './bins/cholesky.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+import { wasmMalloc, resetScratchAllocator, scratchCopyIn, resolveInputPtr } from './runtime';
 import { ArrayStorage } from '../storage';
+import { isComplexDType, type TypedArray } from '../dtype';
 
 import { wasmConfig } from './config';
 
@@ -20,39 +21,54 @@ const BASE_THRESHOLD = 4; // Minimum matrix dimension for WASM (Cholesky is O(nÂ
  */
 export function wasmCholesky(a: ArrayStorage): ArrayStorage | null {
   if (a.ndim !== 2) return null;
+  if (isComplexDType(a.dtype)) return null;
 
   const n = a.shape[0]!;
   if (n !== a.shape[1]!) return null; // Must be square
 
   if (n < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  // Memory layout: a[n*n] + out[n*n]
   const matSize = n * n;
-  const totalF64 = matSize * 2;
-  const totalBytes = totalF64 * 8; // f64 = 8 bytes
+  const outBytes = matSize * 8;
 
-  ensureMemory(totalBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  // Copy input matrix to WASM memory (converting to float64)
-  const aData = new Float64Array(matSize);
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) {
-      aData[i * n + j] = Number(a.get(i, j));
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
+
+  // Resolve input â€” zero-copy if already WASM-backed float64 contiguous
+  let aPtr: number;
+  if (a.isCContiguous && a.dtype === 'float64') {
+    aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, matSize, 8);
+  } else {
+    const aData = new Float64Array(matSize);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        aData[i * n + j] = Number(a.get(i, j));
+      }
     }
+    aPtr = scratchCopyIn(aData as unknown as TypedArray);
   }
 
-  const aPtr = copyIn(aData);
-  const outPtr = alloc(matSize * 8);
-
-  const rc = cholesky_f64(aPtr, outPtr, n);
+  const rc = cholesky_f64(aPtr, outRegion.ptr, n);
 
   if (rc !== 0) {
+    outRegion.release();
     throw new Error('cholesky: matrix is not positive definite');
   }
 
-  const outData = copyOut(outPtr, matSize, Float64Array);
-  return ArrayStorage.fromData(outData, [n, n], 'float64');
+  return ArrayStorage.fromWasmRegion(
+    [n, n],
+    'float64',
+    outRegion,
+    matSize,
+    Float64Array as unknown as new (
+      buffer: ArrayBuffer,
+      byteOffset: number,
+      length: number
+    ) => TypedArray
+  );
 }
 
 /**
@@ -62,6 +78,7 @@ export function wasmCholesky(a: ArrayStorage): ArrayStorage | null {
  */
 export function wasmCholeskyF32(a: ArrayStorage): ArrayStorage | null {
   if (a.ndim !== 2) return null;
+  if (isComplexDType(a.dtype)) return null;
 
   const n = a.shape[0]!;
   if (n !== a.shape[1]!) return null;
@@ -69,28 +86,43 @@ export function wasmCholeskyF32(a: ArrayStorage): ArrayStorage | null {
   if (n < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
   const matSize = n * n;
-  const totalF32 = matSize * 2;
-  const totalBytes = totalF32 * 4; // f32 = 4 bytes
+  const outBytes = matSize * 4;
 
-  ensureMemory(totalBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const aData = new Float32Array(matSize);
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) {
-      aData[i * n + j] = Number(a.get(i, j));
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
+
+  let aPtr: number;
+  if (a.isCContiguous && a.dtype === 'float32') {
+    aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, matSize, 4);
+  } else {
+    const aData = new Float32Array(matSize);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        aData[i * n + j] = Number(a.get(i, j));
+      }
     }
+    aPtr = scratchCopyIn(aData as unknown as TypedArray);
   }
 
-  const aPtr = copyIn(aData);
-  const outPtr = alloc(matSize * 4);
-
-  const rc = cholesky_f32(aPtr, outPtr, n);
+  const rc = cholesky_f32(aPtr, outRegion.ptr, n);
 
   if (rc !== 0) {
+    outRegion.release();
     throw new Error('cholesky: matrix is not positive definite');
   }
 
-  const outData = copyOut(outPtr, matSize, Float32Array);
-  return ArrayStorage.fromData(outData, [n, n], 'float32');
+  return ArrayStorage.fromWasmRegion(
+    [n, n],
+    'float32',
+    outRegion,
+    matSize,
+    Float32Array as unknown as new (
+      buffer: ArrayBuffer,
+      byteOffset: number,
+      length: number
+    ) => TypedArray
+  );
 }

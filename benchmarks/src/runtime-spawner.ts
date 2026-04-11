@@ -53,9 +53,12 @@ export async function detectRuntimes(): Promise<RuntimeInfo[]> {
 function getRuntimeArgs(runtime: RuntimeName): { cmd: string; args: string[] } {
   switch (runtime) {
     case 'node':
-      return { cmd: 'node', args: [RUNNER_PATH] };
+      return { cmd: 'node', args: ['--expose-gc', RUNNER_PATH] };
     case 'deno':
-      return { cmd: 'deno', args: ['run', '--allow-read', '--allow-env', RUNNER_PATH] };
+      return {
+        cmd: 'deno',
+        args: ['run', '--allow-read', '--allow-env', '--v8-flags=--expose-gc', RUNNER_PATH],
+      };
     case 'bun':
       return { cmd: 'bun', args: ['run', RUNNER_PATH] };
   }
@@ -68,7 +71,10 @@ export async function spawnRuntimeBenchmark(
   runtime: RuntimeName,
   specs: BenchmarkCase[],
   minSampleTimeMs: number,
-  targetSamples: number
+  targetSamples: number,
+  noWasm: boolean = false,
+  expectedWasm: Record<string, boolean> = {},
+  sizeScale?: string
 ): Promise<{ results: BenchmarkTiming[]; version: string }> {
   const { cmd, args } = getRuntimeArgs(runtime);
 
@@ -111,7 +117,9 @@ export async function spawnRuntimeBenchmark(
         resolve({ results, version });
       } catch (err) {
         reject(
-          new Error(`Failed to parse ${runtime} output: ${err}\nstdout: ${stdout.substring(0, 500)}`)
+          new Error(
+            `Failed to parse ${runtime} output: ${err}\nstdout: ${stdout.substring(0, 500)}`
+          )
         );
       }
     });
@@ -127,6 +135,9 @@ export async function spawnRuntimeBenchmark(
         config: {
           minSampleTimeMs,
           targetSamples,
+          noWasm,
+          expectedWasm,
+          sizeScale,
         },
       })
     );

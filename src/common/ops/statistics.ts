@@ -6,7 +6,40 @@
  */
 
 import { ArrayStorage } from '../storage';
-import { isComplexDType, throwIfComplex, TypedArray } from '../dtype';
+import { Complex } from '../complex';
+import {
+  getComplexComponentDType,
+  getTypedArrayConstructor,
+  hasFloat16,
+  isBigIntDType,
+  isComplexDType,
+  isFloatDType,
+  promoteDTypes,
+  throwIfComplex,
+  TypedArray,
+  type DType,
+} from '../dtype';
+import { wasmCorrelate } from '../wasm/correlate';
+import { wasmConvolve } from '../wasm/convolve';
+import { wasmMatmul } from '../wasm/matmul';
+
+/**
+ * Extract real parts from a complex array into a float array.
+ * complex128 → float64, complex64 → float32.
+ */
+function extractRealPart(a: ArrayStorage): ArrayStorage {
+  const shape = Array.from(a.shape);
+  const size = a.size;
+  const realDtype = getComplexComponentDType(a.dtype);
+  const result = ArrayStorage.empty(shape, realDtype);
+  const resultData = result.data as Float64Array | Float32Array;
+  const srcData = a.data as Float64Array | Float32Array;
+  const off = a.offset;
+  for (let i = 0; i < size; i++) {
+    resultData[i] = srcData[(off + i) * 2]!;
+  }
+  return result;
+}
 
 /**
  * Count number of occurrences of each value in array of non-negative ints.
@@ -45,24 +78,26 @@ export function bincount(
       throw new Error('weights array must have same length as x');
     }
     const weightsData = weights.data;
-    const resultData = new Float64Array(outputSize);
+    const result = ArrayStorage.empty([outputSize], 'float64');
+    const resultData = result.data as Float64Array;
 
     for (let i = 0; i < size; i++) {
       const idx = Number(xData[i]);
       resultData[idx]! += Number(weightsData[i]);
     }
 
-    return ArrayStorage.fromData(resultData, [outputSize], 'float64');
+    return result;
   } else {
     // Unweighted bincount
-    const resultData = new Float64Array(outputSize);
+    const result = ArrayStorage.empty([outputSize], 'float64');
+    const resultData = result.data as Float64Array;
 
     for (let i = 0; i < size; i++) {
       const idx = Number(xData[i]);
       resultData[idx]!++;
     }
 
-    return ArrayStorage.fromData(resultData, [outputSize], 'float64');
+    return result;
   }
 }
 
@@ -86,7 +121,8 @@ export function digitize(
   const xSize = x.size;
   const numBins = bins.size;
 
-  const resultData = new Float64Array(xSize);
+  const result = ArrayStorage.empty([...x.shape], 'float64');
+  const resultData = result.data as Float64Array;
 
   // Check if bins is monotonically increasing or decreasing
   let increasing = true;
@@ -132,7 +168,7 @@ export function digitize(
     resultData[i] = idx;
   }
 
-  return ArrayStorage.fromData(resultData, [...x.shape], 'float64');
+  return result;
 }
 
 // Binary search helpers
@@ -181,9 +217,18 @@ export function histogram(
   density: boolean = false,
   weights?: ArrayStorage
 ): { hist: ArrayStorage; bin_edges: ArrayStorage } {
-  throwIfComplex(a.dtype, 'histogram', 'histogram requires real numbers.');
-  if (typeof bins !== 'number') {
-    throwIfComplex(bins.dtype, 'histogram', 'histogram requires real numbers.');
+  // Complex input: use real part (matches NumPy behavior)
+  if (isComplexDType(a.dtype)) {
+    const realPart = extractRealPart(a);
+    const result = histogram(realPart, bins, range, density, weights);
+    realPart.dispose();
+    return result;
+  }
+  if (typeof bins !== 'number' && isComplexDType(bins.dtype)) {
+    const realBins = extractRealPart(bins);
+    const result = histogram(a, realBins, range, density, weights);
+    realBins.dispose();
+    return result;
   }
   const aData = a.data;
   const aSize = a.size;
@@ -213,9 +258,26 @@ export function histogram(
     }
 
     binEdges = [];
-    const step = (maxVal - minVal) / bins;
-    for (let i = 0; i <= bins; i++) {
-      binEdges.push(minVal + i * step);
+    // Compute edges in the input dtype's precision to match NumPy.
+    // NumPy computes bin edges in the input dtype, so for float16/float32
+    // the step and arithmetic are done in that precision, with intermediate
+    // rounding affecting the final edges.
+    const Ctor = getTypedArrayConstructor(a.dtype);
+    if (Ctor && isFloatDType(a.dtype) && a.dtype !== 'float64') {
+      // Use a typed array to compute edges in the input dtype's precision
+      const tmp = new Ctor(3); // [step, edge, minVal]
+      tmp[0] = (maxVal - minVal) / bins;
+      tmp[2] = minVal;
+      for (let i = 0; i <= bins; i++) {
+        // Compute minVal + i * step in the input dtype
+        tmp[1] = Number(tmp[2]!) + i * Number(tmp[0]!);
+        binEdges.push(Number(tmp[1]!));
+      }
+    } else {
+      const step = (maxVal - minVal) / bins;
+      for (let i = 0; i <= bins; i++) {
+        binEdges.push(minVal + i * step);
+      }
     }
   } else {
     // bins is an ArrayStorage of bin edges
@@ -227,7 +289,8 @@ export function histogram(
   }
 
   const numBins = binEdges.length - 1;
-  const hist = new Float64Array(numBins);
+  const histStorage = ArrayStorage.zeros([numBins], 'float64');
+  const hist = histStorage.data as Float64Array;
 
   // Compute histogram
   const weightsData = weights?.data;
@@ -271,7 +334,7 @@ export function histogram(
   }
 
   return {
-    hist: ArrayStorage.fromData(hist, [numBins], 'float64'),
+    hist: histStorage,
     bin_edges: ArrayStorage.fromData(new Float64Array(binEdges), [binEdges.length], 'float64'),
   };
 }
@@ -348,9 +411,20 @@ export function histogram2d(
       }
     }
     xEdges = [];
-    const step = (xMax - xMin) / nxBins;
-    for (let i = 0; i <= nxBins; i++) {
-      xEdges.push(xMin + i * step);
+    const xCtor = getTypedArrayConstructor(x.dtype);
+    if (xCtor && isFloatDType(x.dtype) && x.dtype !== 'float64') {
+      const tmp = new xCtor(3);
+      tmp[0] = (xMax - xMin) / nxBins;
+      tmp[2] = xMin;
+      for (let i = 0; i <= nxBins; i++) {
+        tmp[1] = Number(tmp[2]!) + i * Number(tmp[0]!);
+        xEdges.push(Number(tmp[1]!));
+      }
+    } else {
+      const step = (xMax - xMin) / nxBins;
+      for (let i = 0; i <= nxBins; i++) {
+        xEdges.push(xMin + i * step);
+      }
     }
   } else {
     const edgesData = nxBins.data;
@@ -379,9 +453,20 @@ export function histogram2d(
       }
     }
     yEdges = [];
-    const step = (yMax - yMin) / nyBins;
-    for (let i = 0; i <= nyBins; i++) {
-      yEdges.push(yMin + i * step);
+    const yCtor = getTypedArrayConstructor(y.dtype);
+    if (yCtor && isFloatDType(y.dtype) && y.dtype !== 'float64') {
+      const tmp = new yCtor(3);
+      tmp[0] = (yMax - yMin) / nyBins;
+      tmp[2] = yMin;
+      for (let i = 0; i <= nyBins; i++) {
+        tmp[1] = Number(tmp[2]!) + i * Number(tmp[0]!);
+        yEdges.push(Number(tmp[1]!));
+      }
+    } else {
+      const step = (yMax - yMin) / nyBins;
+      for (let i = 0; i <= nyBins; i++) {
+        yEdges.push(yMin + i * step);
+      }
     }
   } else {
     const edgesData = nyBins.data;
@@ -393,7 +478,8 @@ export function histogram2d(
 
   const nx = xEdges.length - 1;
   const ny = yEdges.length - 1;
-  const hist = new Float64Array(nx * ny);
+  const histStorage = ArrayStorage.zeros([nx, ny], 'float64');
+  const hist = histStorage.data as Float64Array;
 
   // Compute histogram
   const weightsData = weights?.data;
@@ -444,7 +530,7 @@ export function histogram2d(
   }
 
   return {
-    hist: ArrayStorage.fromData(hist, [nx, ny], 'float64'),
+    hist: histStorage,
     x_edges: ArrayStorage.fromData(new Float64Array(xEdges), [xEdges.length], 'float64'),
     y_edges: ArrayStorage.fromData(new Float64Array(yEdges), [yEdges.length], 'float64'),
   };
@@ -529,7 +615,8 @@ export function histogramdd(
   // Compute histogram shape
   const histShape = binCounts.slice();
   const histSize = histShape.reduce((a, b) => a * b, 1);
-  const hist = new Float64Array(histSize);
+  const histStorage = ArrayStorage.zeros(histShape, 'float64');
+  const hist = histStorage.data as Float64Array;
 
   // Compute strides for indexing into histogram
   const strides: number[] = new Array(D);
@@ -601,7 +688,7 @@ export function histogramdd(
   );
 
   return {
-    hist: ArrayStorage.fromData(hist, histShape, 'float64'),
+    hist: histStorage,
     edges: edgeStorages,
   };
 }
@@ -617,7 +704,7 @@ export function histogramdd(
 export function correlate(
   a: ArrayStorage,
   v: ArrayStorage,
-  mode: 'full' | 'same' | 'valid' = 'full'
+  mode: 'full' | 'same' | 'valid' = 'valid'
 ): ArrayStorage {
   const aData = a.data;
   const vData = v.data;
@@ -646,16 +733,16 @@ export function correlate(
           let aRe: number, aIm: number, vRe: number, vIm: number;
 
           if (aComplex) {
-            aRe = (aData as Float64Array)[n * 2]!;
-            aIm = (aData as Float64Array)[n * 2 + 1]!;
+            aRe = (aData as Float64Array | Float32Array)[n * 2]!;
+            aIm = (aData as Float64Array | Float32Array)[n * 2 + 1]!;
           } else {
             aRe = Number(aData[n]!);
             aIm = 0;
           }
 
           if (vComplex) {
-            vRe = (vData as Float64Array)[vIdx * 2]!;
-            vIm = (vData as Float64Array)[vIdx * 2 + 1]!;
+            vRe = (vData as Float64Array | Float32Array)[vIdx * 2]!;
+            vIm = (vData as Float64Array | Float32Array)[vIdx * 2 + 1]!;
           } else {
             vRe = Number(vData[vIdx]!);
             vIm = 0;
@@ -673,13 +760,16 @@ export function correlate(
     }
 
     // Pack into interleaved format and return based on mode
+    // Promote complex64+complex64 → complex64, mixed → complex128 (matches NumPy)
+    const outComplexDtype = promoteDTypes(a.dtype as DType, v.dtype as DType);
     const packResult = (re: Float64Array, im: Float64Array, len: number, start: number = 0) => {
-      const result = new Float64Array(len * 2);
+      const storage = ArrayStorage.empty([len], outComplexDtype);
+      const result = storage.data as Float64Array | Float32Array;
       for (let i = 0; i < len; i++) {
         result[i * 2] = re[start + i]!;
         result[i * 2 + 1] = im[start + i]!;
       }
-      return ArrayStorage.fromData(result, [len], 'complex128');
+      return storage;
     };
 
     if (mode === 'full') {
@@ -694,41 +784,83 @@ export function correlate(
     }
   }
 
-  // Real arrays
-  const fullResult = new Float64Array(fullLen);
-
-  for (let k = 0; k < fullLen; k++) {
-    let sum = 0;
-    const offset = k - vLen + 1;
-
-    for (let n = 0; n < aLen; n++) {
-      const vIdx = n - offset;
-      if (vIdx >= 0 && vIdx < vLen) {
-        sum += Number(aData[n]) * Number(vData[vIdx]);
-      }
+  // Try WASM fast path for real arrays
+  const wasmFull = wasmCorrelate(a, v);
+  if (wasmFull) {
+    if (mode === 'full') return wasmFull;
+    const wasmData = wasmFull.data;
+    if (mode === 'same') {
+      const start = Math.floor((fullLen - aLen) / 2);
+      const sameResult = ArrayStorage.empty([aLen], wasmFull.dtype);
+      const result = sameResult.data as Float64Array;
+      for (let i = 0; i < aLen; i++) result[i] = wasmData[start + i] as number;
+      return sameResult;
+    } else {
+      const validLen = Math.max(aLen, vLen) - Math.min(aLen, vLen) + 1;
+      const start = Math.min(aLen, vLen) - 1;
+      const validResult = ArrayStorage.empty([validLen], wasmFull.dtype);
+      const result = validResult.data as Float64Array;
+      for (let i = 0; i < validLen; i++) result[i] = wasmData[start + i] as number;
+      return validResult;
     }
+  }
 
-    fullResult[k] = sum;
+  // Real arrays — JS fallback (preserve input dtype, matching NumPy)
+  const outDtype = promoteDTypes(a.dtype as DType, v.dtype as DType);
+  const fullStorage = ArrayStorage.empty([fullLen], outDtype);
+  const fullResult = fullStorage.data;
+
+  if (isBigIntDType(outDtype)) {
+    const aBig = aData as BigInt64Array | BigUint64Array;
+    const vBig = vData as BigInt64Array | BigUint64Array;
+    const out = fullResult as BigInt64Array | BigUint64Array;
+    for (let k = 0; k < fullLen; k++) {
+      let sum = 0n;
+      const offset = k - vLen + 1;
+      for (let n = 0; n < aLen; n++) {
+        const vIdx = n - offset;
+        if (vIdx >= 0 && vIdx < vLen) {
+          sum += aBig[n]! * vBig[vIdx]!;
+        }
+      }
+      out[k] = sum;
+    }
+  } else {
+    for (let k = 0; k < fullLen; k++) {
+      let sum = 0;
+      const offset = k - vLen + 1;
+      for (let n = 0; n < aLen; n++) {
+        const vIdx = n - offset;
+        if (vIdx >= 0 && vIdx < vLen) {
+          sum += Number(aData[n]) * Number(vData[vIdx]);
+        }
+      }
+      fullResult[k] = sum;
+    }
   }
 
   // Return based on mode
   if (mode === 'full') {
-    return ArrayStorage.fromData(fullResult, [fullLen], 'float64');
+    return fullStorage;
   } else if (mode === 'same') {
     const start = Math.floor((fullLen - aLen) / 2);
-    const result = new Float64Array(aLen);
+    const sameStorage = ArrayStorage.empty([aLen], outDtype);
+    const result = sameStorage.data;
     for (let i = 0; i < aLen; i++) {
       result[i] = fullResult[start + i]!;
     }
-    return ArrayStorage.fromData(result, [aLen], 'float64');
+    fullStorage.dispose();
+    return sameStorage;
   } else {
     const validLen = Math.max(aLen, vLen) - Math.min(aLen, vLen) + 1;
     const start = Math.min(aLen, vLen) - 1;
-    const result = new Float64Array(validLen);
+    const validStorage = ArrayStorage.empty([validLen], outDtype);
+    const result = validStorage.data;
     for (let i = 0; i < validLen; i++) {
       result[i] = fullResult[start + i]!;
     }
-    return ArrayStorage.fromData(result, [validLen], 'float64');
+    fullStorage.dispose();
+    return validStorage;
   }
 }
 
@@ -745,34 +877,62 @@ export function convolve(
   v: ArrayStorage,
   mode: 'full' | 'same' | 'valid' = 'full'
 ): ArrayStorage {
+  const vLen = v.size;
+  const aLen = a.size;
+  const vComplex = isComplexDType(v.dtype);
+
+  // Try WASM fast path for non-complex
+  if (!vComplex && !isComplexDType(a.dtype)) {
+    const wasmFull = wasmConvolve(a, v);
+    if (wasmFull) {
+      const fullLen = aLen + vLen - 1;
+      if (mode === 'full') return wasmFull;
+      const wasmData = wasmFull.data;
+      if (mode === 'same') {
+        const start = Math.floor((fullLen - aLen) / 2);
+        const sameResult = ArrayStorage.empty([aLen], wasmFull.dtype);
+        const result = sameResult.data as Float64Array;
+        for (let i = 0; i < aLen; i++) result[i] = wasmData[start + i] as number;
+        return sameResult;
+      } else {
+        const validLen = Math.max(aLen, vLen) - Math.min(aLen, vLen) + 1;
+        const start = Math.min(aLen, vLen) - 1;
+        const validResult = ArrayStorage.empty([validLen], wasmFull.dtype);
+        const result = validResult.data as Float64Array;
+        for (let i = 0; i < validLen; i++) result[i] = wasmData[start + i] as number;
+        return validResult;
+      }
+    }
+  }
+
   // Convolution is correlation with v reversed (without conjugation)
   const vData = v.data;
-  const vLen = v.size;
-  const vComplex = isComplexDType(v.dtype);
 
   // Create reversed v
   let vReversedStorage: ArrayStorage;
 
   if (vComplex) {
-    const vReversed = new Float64Array(vLen * 2);
+    const isC64 = v.dtype === 'complex64';
+    const vReversed = isC64 ? new Float32Array(vLen * 2) : new Float64Array(vLen * 2);
     for (let i = 0; i < vLen; i++) {
       const srcIdx = vLen - 1 - i;
-      vReversed[i * 2] = (vData as Float64Array)[srcIdx * 2]!;
-      vReversed[i * 2 + 1] = (vData as Float64Array)[srcIdx * 2 + 1]!;
+      vReversed[i * 2] = (vData as Float64Array | Float32Array)[srcIdx * 2]!;
+      vReversed[i * 2 + 1] = (vData as Float64Array | Float32Array)[srcIdx * 2 + 1]!;
     }
     vReversedStorage = ArrayStorage.fromData(vReversed, [vLen], v.dtype);
   } else {
-    const vReversed = new Float64Array(vLen);
+    // Preserve dtype for reversed v so correlate output matches input dtype
+    vReversedStorage = ArrayStorage.empty([vLen], v.dtype);
+    const vRevData = vReversedStorage.data;
     for (let i = 0; i < vLen; i++) {
-      vReversed[i] = Number(vData[vLen - 1 - i]);
+      vRevData[i] = vData[vLen - 1 - i]!;
     }
-    vReversedStorage = ArrayStorage.fromData(vReversed, [vLen], 'float64');
   }
 
   // For convolution, we need correlation without conjugation
   // So we manually conjugate vReversed to cancel the conjugation in correlate
   if (vComplex) {
-    const data = vReversedStorage.data as Float64Array;
+    const data = vReversedStorage.data as Float64Array | Float32Array;
     for (let i = 0; i < vLen; i++) {
       data[i * 2 + 1] = -data[i * 2 + 1]!; // Negate imaginary to cancel conjugation
     }
@@ -799,7 +959,15 @@ export function cov(
   ddof?: number
 ): ArrayStorage {
   const mShape = m.shape;
-  const mData = m.data;
+  // Bulk-convert float16 to float64 upfront to avoid per-element f16→f64 overhead
+  const mData =
+    m.dtype === 'float16'
+      ? (() => {
+          const f = new Float64Array(m.size);
+          f.set(m.data.subarray(m.offset, m.offset + m.size) as unknown as ArrayLike<number>);
+          return f;
+        })()
+      : m.data;
   const isComplex = isComplexDType(m.dtype) || (y !== undefined && isComplexDType(y.dtype));
 
   // Determine effective ddof
@@ -890,9 +1058,9 @@ export function cov(
 
         const divisor = n - effectiveDdof;
         if (divisor <= 0) {
-          const nanResult = new Float64Array(8);
-          nanResult.fill(NaN);
-          return ArrayStorage.fromData(nanResult, [2, 2], 'complex128');
+          const nanStorage = ArrayStorage.empty([2, 2], 'complex128');
+          (nanStorage.data as Float64Array).fill(NaN);
+          return nanStorage;
         }
 
         varMRe /= divisor;
@@ -903,7 +1071,8 @@ export function cov(
         covYMIm /= divisor;
 
         // Pack into interleaved format: [[varM, covMY], [covYM, varY]]
-        const result = new Float64Array(8);
+        const resultStorage = ArrayStorage.empty([2, 2], 'complex128');
+        const result = resultStorage.data as Float64Array;
         result[0] = varMRe;
         result[1] = varMIm; // [0,0]
         result[2] = covMYRe;
@@ -912,7 +1081,7 @@ export function cov(
         result[5] = covYMIm; // [1,0]
         result[6] = varYRe;
         result[7] = varYIm; // [1,1]
-        return ArrayStorage.fromData(result, [2, 2], 'complex128');
+        return resultStorage;
       }
 
       // Real 1D case with y
@@ -1035,11 +1204,12 @@ export function cov(
     }
 
     // Compute complex covariance matrix (Hermitian: cov[i,j] = conj(cov[j,i]))
-    const covMatrix = new Float64Array(numVars * numVars * 2);
+    const covStorage = ArrayStorage.empty([numVars, numVars], 'complex128');
+    const covMatrix = covStorage.data as Float64Array;
 
     if (divisor <= 0) {
       covMatrix.fill(NaN);
-      return ArrayStorage.fromData(covMatrix, [numVars, numVars], 'complex128');
+      return covStorage;
     }
 
     for (let i = 0; i < numVars; i++) {
@@ -1064,46 +1234,76 @@ export function cov(
       }
     }
 
-    return ArrayStorage.fromData(covMatrix, [numVars, numVars], 'complex128');
+    return covStorage;
   }
 
-  // Real 2D case
-  // Compute means for each variable
-  const means = new Float64Array(numVars);
+  // Real 2D case — center data, then cov = centered @ centered^T / divisor.
+  // Always use float64 for intermediate computation to match NumPy's precision.
+
+  // Step 1: Build centered matrix in WASM [numVars × numObs]
+  const centeredStorage = ArrayStorage.empty([numVars, numObs], 'float64');
+  const centered = centeredStorage.data as Float64Array;
   for (let i = 0; i < numVars; i++) {
     let sum = 0;
     for (let j = 0; j < numObs; j++) {
       const idx = rowvar ? i * numObs + j : j * numVars + i;
       sum += Number(mData[idx]);
     }
-    means[i] = sum / numObs;
-  }
-
-  // Compute covariance matrix
-  const covMatrix = new Float64Array(numVars * numVars);
-
-  if (divisor <= 0) {
-    covMatrix.fill(NaN);
-    return ArrayStorage.fromData(covMatrix, [numVars, numVars], 'float64');
-  }
-
-  for (let i = 0; i < numVars; i++) {
-    for (let j = i; j < numVars; j++) {
-      let sum = 0;
-      for (let k = 0; k < numObs; k++) {
-        const idxI = rowvar ? i * numObs + k : k * numVars + i;
-        const idxJ = rowvar ? j * numObs + k : k * numVars + j;
-        const di = Number(mData[idxI]) - means[i]!;
-        const dj = Number(mData[idxJ]) - means[j]!;
-        sum += di * dj;
-      }
-      const covVal = sum / divisor;
-      covMatrix[i * numVars + j] = covVal;
-      covMatrix[j * numVars + i] = covVal; // Symmetric
+    const mean = sum / numObs;
+    const row = i * numObs;
+    for (let j = 0; j < numObs; j++) {
+      const idx = rowvar ? i * numObs + j : j * numVars + i;
+      centered[row + j] = Number(mData[idx]) - mean;
     }
   }
 
-  return ArrayStorage.fromData(covMatrix, [numVars, numVars], 'float64');
+  if (divisor <= 0) {
+    centeredStorage.dispose();
+    const covStorage = ArrayStorage.empty([numVars, numVars], 'float64');
+    (covStorage.data as Float64Array).fill(NaN);
+    return covStorage;
+  }
+
+  // Step 2: cov = centered @ centeredT / divisor — use WASM matmul
+  // Create explicit transpose (contiguous) for WASM matmul
+  const centeredTStorage = ArrayStorage.empty([numObs, numVars], 'float64');
+  const centeredT = centeredTStorage.data as Float64Array;
+  for (let i = 0; i < numVars; i++) {
+    for (let j = 0; j < numObs; j++) {
+      centeredT[j * numVars + i] = centered[i * numObs + j]!;
+    }
+  }
+
+  const product = wasmMatmul(centeredStorage, centeredTStorage);
+  centeredStorage.dispose();
+  centeredTStorage.dispose();
+
+  if (product) {
+    // Scale by 1/divisor in-place
+    const covMatrix = product.data as Float64Array;
+    const invDiv = 1.0 / divisor;
+    for (let i = 0; i < numVars * numVars; i++) covMatrix[i] = covMatrix[i]! * invDiv;
+    return product;
+  }
+
+  // JS fallback (shouldn't happen for float64 contiguous arrays)
+  const covStorage = ArrayStorage.empty([numVars, numVars], 'float64');
+  const covMatrix = covStorage.data as Float64Array;
+  const invDiv = 1.0 / divisor;
+  for (let i = 0; i < numVars; i++) {
+    const rowI = i * numObs;
+    for (let j = i; j < numVars; j++) {
+      const rowJ = j * numObs;
+      let sum = 0;
+      for (let k = 0; k < numObs; k++) {
+        sum += centered[rowI + k]! * centered[rowJ + k]!;
+      }
+      const covVal = sum * invDiv;
+      covMatrix[i * numVars + j] = covVal;
+      covMatrix[j * numVars + i] = covVal;
+    }
+  }
+  return covStorage;
 }
 
 /**
@@ -1128,59 +1328,67 @@ export function corrcoef(x: ArrayStorage, y?: ArrayStorage, rowvar: boolean = tr
   // Compute covariance matrix
   const covMatrix = cov(x, y, rowvar, false);
 
-  const covData = covMatrix.data;
-  const shape = covMatrix.shape;
-  const n = shape[0]!;
+  try {
+    const covData = covMatrix.data;
+    const shape = covMatrix.shape;
+    const n = shape[0]!;
 
-  if (isComplex) {
-    // Complex correlation coefficients
-    // corr[i,j] = cov[i,j] / sqrt(cov[i,i] * cov[j,j])
-    // Diagonal elements (variances) are real, so sqrt(var_i * var_j) is real
-    const corrData = new Float64Array(n * n * 2);
+    if (isComplex) {
+      // Complex correlation coefficients
+      // corr[i,j] = cov[i,j] / sqrt(cov[i,i] * cov[j,j])
+      // Diagonal elements (variances) are real, so sqrt(var_i * var_j) is real
+      const corrStorage = ArrayStorage.empty([n, n], 'complex128');
+      const corrData = corrStorage.data as Float64Array;
 
-    for (let i = 0; i < n; i++) {
-      for (let j = 0; j < n; j++) {
-        // Get cov[i,j] (complex)
-        const covIJRe = (covData as Float64Array)[(i * n + j) * 2]!;
-        const covIJIm = (covData as Float64Array)[(i * n + j) * 2 + 1]!;
-        // Variances are real (imaginary part is 0 for diagonal elements)
-        const varI = (covData as Float64Array)[(i * n + i) * 2]!;
-        const varJ = (covData as Float64Array)[(j * n + j) * 2]!;
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < n; j++) {
+          // Get cov[i,j] (complex)
+          const covIJRe = (covData as Float64Array)[(i * n + j) * 2]!;
+          const covIJIm = (covData as Float64Array)[(i * n + j) * 2 + 1]!;
+          // Variances are real (imaginary part is 0 for diagonal elements)
+          const varI = (covData as Float64Array)[(i * n + i) * 2]!;
+          const varJ = (covData as Float64Array)[(j * n + j) * 2]!;
 
-        const outIdx = (i * n + j) * 2;
-        if (varI <= 0 || varJ <= 0) {
-          corrData[outIdx] = NaN;
-          corrData[outIdx + 1] = NaN;
-        } else {
-          const divisor = Math.sqrt(varI * varJ);
-          corrData[outIdx] = covIJRe / divisor;
-          corrData[outIdx + 1] = covIJIm / divisor;
+          const outIdx = (i * n + j) * 2;
+          if (varI <= 0 || varJ <= 0) {
+            corrData[outIdx] = NaN;
+            corrData[outIdx + 1] = NaN;
+          } else {
+            const divisor = Math.sqrt(varI * varJ);
+            corrData[outIdx] = covIJRe / divisor;
+            corrData[outIdx + 1] = covIJIm / divisor;
+          }
         }
       }
+
+      return corrStorage;
     }
 
-    return ArrayStorage.fromData(corrData, [n, n], 'complex128');
-  }
+    // Real correlation coefficients
+    // corr[i,j] = cov[i,j] / sqrt(cov[i,i] * cov[j,j])
+    const corrStorage = ArrayStorage.empty([n, n], 'float64');
+    const corrData = corrStorage.data as Float64Array;
+    const cData = covData as Float64Array;
 
-  // Real correlation coefficients
-  // corr[i,j] = cov[i,j] / sqrt(cov[i,i] * cov[j,j])
-  const corrData = new Float64Array(n * n);
+    // Precompute 1/sqrt(variance) for each variable
+    const invStd = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = cData[i * n + i]!;
+      invStd[i] = v > 0 ? 1.0 / Math.sqrt(v) : NaN;
+    }
 
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) {
-      const covIJ = Number(covData[i * n + j]);
-      const varI = Number(covData[i * n + i]);
-      const varJ = Number(covData[j * n + j]);
-
-      if (varI <= 0 || varJ <= 0) {
-        corrData[i * n + j] = NaN;
-      } else {
-        corrData[i * n + j] = covIJ / Math.sqrt(varI * varJ);
+    for (let i = 0; i < n; i++) {
+      for (let j = i; j < n; j++) {
+        const val = cData[i * n + j]! * invStd[i]! * invStd[j]!;
+        corrData[i * n + j] = val;
+        corrData[j * n + i] = val;
       }
     }
-  }
 
-  return ArrayStorage.fromData(corrData, [n, n], 'float64');
+    return corrStorage;
+  } finally {
+    covMatrix.dispose();
+  }
 }
 
 /**
@@ -1242,14 +1450,17 @@ export function histogram_bin_edges(
   // Ensure at least 1 bin
   numBins = Math.max(1, Math.round(numBins));
 
-  // Compute bin edges
-  const binEdges = new Float64Array(numBins + 1);
+  // Preserve float32/float16 precision; all other types (int, bool, float64) use float64 edges
+  const edgeDtype =
+    a.dtype === 'float32' ? 'float32' : a.dtype === 'float16' ? 'float16' : 'float64';
+  const edgeStorage = ArrayStorage.empty([numBins + 1], edgeDtype);
+  const binEdges = edgeStorage.data as Float64Array;
   const step = (maxVal - minVal) / numBins;
   for (let i = 0; i <= numBins; i++) {
     binEdges[i] = minVal + i * step;
   }
 
-  return ArrayStorage.fromData(binEdges, [numBins + 1], 'float64');
+  return edgeStorage;
 }
 
 /**
@@ -1354,6 +1565,145 @@ function computeSkewness(values: number[], mean: number, std: number): number {
 }
 
 /**
+ * Trapezoidal integration for complex arrays.
+ * Integrates complex values, producing a complex result.
+ */
+function trapezoidComplex(
+  y: ArrayStorage,
+  x: ArrayStorage | undefined,
+  dx: number,
+  axis: number
+): ArrayStorage | Complex {
+  const yShape = Array.from(y.shape);
+  const ndim = yShape.length;
+
+  if (axis < 0) axis = ndim + axis;
+  if (axis < 0 || axis >= ndim) {
+    throw new Error(`axis ${axis} is out of bounds for array of dimension ${ndim}`);
+  }
+
+  const axisSize = yShape[axis]!;
+  if (axisSize < 2) {
+    throw new Error('trapezoid requires at least 2 samples along axis');
+  }
+
+  let xValues: Float64Array;
+  if (x !== undefined) {
+    if (isComplexDType(x.dtype)) {
+      throw new Error('trapezoid requires real x values.');
+    }
+    if (x.size !== axisSize) {
+      throw new Error(`x array size (${x.size}) must match y axis size (${axisSize})`);
+    }
+    const xData = x.data;
+    xValues = new Float64Array(axisSize);
+    for (let i = 0; i < axisSize; i++) {
+      xValues[i] = Number(xData[i]);
+    }
+  } else {
+    xValues = new Float64Array(axisSize);
+    for (let i = 0; i < axisSize; i++) {
+      xValues[i] = i * dx;
+    }
+  }
+
+  const yData = y.data as Float64Array | Float32Array;
+  const yOff = y.offset;
+
+  // 1D case
+  if (ndim === 1) {
+    let integralRe = 0;
+    let integralIm = 0;
+    for (let i = 0; i < axisSize - 1; i++) {
+      const y0Re = yData[(yOff + i) * 2]!;
+      const y0Im = yData[(yOff + i) * 2 + 1]!;
+      const y1Re = yData[(yOff + i + 1) * 2]!;
+      const y1Im = yData[(yOff + i + 1) * 2 + 1]!;
+      const dx_i = xValues[i + 1]! - xValues[i]!;
+      integralRe += 0.5 * (y0Re + y1Re) * dx_i;
+      integralIm += 0.5 * (y0Im + y1Im) * dx_i;
+    }
+    return new Complex(integralRe, integralIm);
+  }
+
+  // N-D case
+  const outShape = [...yShape];
+  outShape.splice(axis, 1);
+  const outSize = outShape.reduce((a, b) => a * b, 1);
+
+  const resultStorage = ArrayStorage.empty(outShape, y.dtype);
+  const resultData = resultStorage.data as Float64Array | Float32Array;
+
+  const yStrides: number[] = new Array(ndim);
+  let stride = 1;
+  for (let i = ndim - 1; i >= 0; i--) {
+    yStrides[i] = stride;
+    stride *= yShape[i]!;
+  }
+
+  const outStrides: number[] = new Array(outShape.length);
+  stride = 1;
+  for (let i = outShape.length - 1; i >= 0; i--) {
+    outStrides[i] = stride;
+    stride *= outShape[i]!;
+  }
+
+  for (let outIdx = 0; outIdx < outSize; outIdx++) {
+    const outCoords: number[] = [];
+    let remaining = outIdx;
+    for (let d = 0; d < outShape.length; d++) {
+      const coord = Math.floor(remaining / outStrides[d]!);
+      remaining %= outStrides[d]!;
+      outCoords.push(coord);
+    }
+
+    const inCoordsBase: number[] = [];
+    let outD = 0;
+    for (let d = 0; d < ndim; d++) {
+      if (d === axis) {
+        inCoordsBase.push(0);
+      } else {
+        inCoordsBase.push(outCoords[outD]!);
+        outD++;
+      }
+    }
+
+    let integralRe = 0;
+    let integralIm = 0;
+    for (let i = 0; i < axisSize - 1; i++) {
+      inCoordsBase[axis] = i;
+      let idx0 = 0;
+      for (let d = 0; d < ndim; d++) {
+        idx0 += inCoordsBase[d]! * yStrides[d]!;
+      }
+      inCoordsBase[axis] = i + 1;
+      let idx1 = 0;
+      for (let d = 0; d < ndim; d++) {
+        idx1 += inCoordsBase[d]! * yStrides[d]!;
+      }
+      const dx_i = xValues[i + 1]! - xValues[i]!;
+      integralRe +=
+        0.5 * (Number(yData[(yOff + idx0) * 2]!) + Number(yData[(yOff + idx1) * 2]!)) * dx_i;
+      integralIm +=
+        0.5 *
+        (Number(yData[(yOff + idx0) * 2 + 1]!) + Number(yData[(yOff + idx1) * 2 + 1]!)) *
+        dx_i;
+    }
+    resultData[outIdx * 2] = integralRe;
+    resultData[outIdx * 2 + 1] = integralIm;
+  }
+
+  if (outShape.length === 0) {
+    const re = Number(resultData[0]!);
+    const im = Number(resultData[1]!);
+    resultStorage.dispose();
+    return new Complex(re, im);
+  }
+
+  return resultStorage;
+}
+
+/**
  * Integrate along the given axis using the composite trapezoidal rule.
  *
  * @param y - Input array to integrate
@@ -1367,10 +1717,13 @@ export function trapezoid(
   x?: ArrayStorage,
   dx: number = 1.0,
   axis: number = -1
-): ArrayStorage | number {
-  throwIfComplex(y.dtype, 'trapezoid', 'trapezoid requires real numbers.');
+): ArrayStorage | number | Complex {
+  // Complex y: integrate complex values using trapezoidal rule
+  if (isComplexDType(y.dtype)) {
+    return trapezoidComplex(y, x, dx, axis);
+  }
   if (x !== undefined) {
-    throwIfComplex(x.dtype, 'trapezoid', 'trapezoid requires real numbers.');
+    throwIfComplex(x.dtype, 'trapezoid', 'trapezoid requires real x values.');
   }
 
   const yShape = Array.from(y.shape);
@@ -1417,6 +1770,29 @@ export function trapezoid(
   // Handle 1D case
   if (ndim === 1) {
     const yData = y.data;
+    const yDtype = y.dtype;
+    if (yDtype === 'float16' && hasFloat16) {
+      const f16 = new Float16Array(1);
+      f16[0] = 0;
+      for (let i = 0; i < axisSize - 1; i++) {
+        const y0 = Number(yData[i]);
+        const y1 = Number(yData[i + 1]);
+        const dx_i = xValues[i + 1]! - xValues[i]!;
+        f16[0] += 0.5 * (y0 + y1) * dx_i;
+      }
+      return Number(f16[0]!);
+    }
+    if (yDtype === 'float32') {
+      const f32 = new Float32Array(1);
+      f32[0] = 0;
+      for (let i = 0; i < axisSize - 1; i++) {
+        const y0 = Number(yData[i]);
+        const y1 = Number(yData[i + 1]);
+        const dx_i = xValues[i + 1]! - xValues[i]!;
+        f32[0] += 0.5 * (y0 + y1) * dx_i;
+      }
+      return f32[0]!;
+    }
     let integral = 0;
     for (let i = 0; i < axisSize - 1; i++) {
       const y0 = Number(yData[i]);
@@ -1429,7 +1805,16 @@ export function trapezoid(
 
   // For N-D arrays
   const outSize = outShape.reduce((a, b) => a * b, 1);
-  const resultData = new Float64Array(outSize);
+  const yDtypeND = y.dtype;
+  const useF16ND = yDtypeND === 'float16' && hasFloat16;
+  const useF32ND = yDtypeND === 'float32';
+  const outDtype = useF16ND
+    ? ('float16' as const)
+    : useF32ND
+      ? ('float32' as const)
+      : ('float64' as const);
+  const resultStorage = ArrayStorage.empty(outShape, outDtype);
+  const resultData = resultStorage.data;
 
   // Compute strides for the input array
   const yStrides: number[] = new Array(ndim);
@@ -1473,33 +1858,68 @@ export function trapezoid(
     }
 
     // Compute integral along axis
-    let integral = 0;
-    for (let i = 0; i < axisSize - 1; i++) {
-      // Get y[i] and y[i+1]
-      inCoordsBase[axis] = i;
-      let idx0 = 0;
-      for (let d = 0; d < ndim; d++) {
-        idx0 += inCoordsBase[d]! * yStrides[d]!;
+    if (useF16ND) {
+      const f16 = new Float16Array(1);
+      f16[0] = 0;
+      for (let i = 0; i < axisSize - 1; i++) {
+        inCoordsBase[axis] = i;
+        let idx0 = 0;
+        for (let d = 0; d < ndim; d++) {
+          idx0 += inCoordsBase[d]! * yStrides[d]!;
+        }
+        inCoordsBase[axis] = i + 1;
+        let idx1 = 0;
+        for (let d = 0; d < ndim; d++) {
+          idx1 += inCoordsBase[d]! * yStrides[d]!;
+        }
+        f16[0] +=
+          0.5 * (Number(yData[idx0]) + Number(yData[idx1])) * (xValues[i + 1]! - xValues[i]!);
       }
-
-      inCoordsBase[axis] = i + 1;
-      let idx1 = 0;
-      for (let d = 0; d < ndim; d++) {
-        idx1 += inCoordsBase[d]! * yStrides[d]!;
+      resultData[outIdx] = f16[0]!;
+    } else if (useF32ND) {
+      const f32 = new Float32Array(1);
+      f32[0] = 0;
+      for (let i = 0; i < axisSize - 1; i++) {
+        inCoordsBase[axis] = i;
+        let idx0 = 0;
+        for (let d = 0; d < ndim; d++) {
+          idx0 += inCoordsBase[d]! * yStrides[d]!;
+        }
+        inCoordsBase[axis] = i + 1;
+        let idx1 = 0;
+        for (let d = 0; d < ndim; d++) {
+          idx1 += inCoordsBase[d]! * yStrides[d]!;
+        }
+        f32[0] +=
+          0.5 * (Number(yData[idx0]) + Number(yData[idx1])) * (xValues[i + 1]! - xValues[i]!);
       }
-
-      const y0 = Number(yData[idx0]);
-      const y1 = Number(yData[idx1]);
-      const dx_i = xValues[i + 1]! - xValues[i]!;
-      integral += 0.5 * (y0 + y1) * dx_i;
+      resultData[outIdx] = f32[0]!;
+    } else {
+      let integral = 0;
+      for (let i = 0; i < axisSize - 1; i++) {
+        inCoordsBase[axis] = i;
+        let idx0 = 0;
+        for (let d = 0; d < ndim; d++) {
+          idx0 += inCoordsBase[d]! * yStrides[d]!;
+        }
+        inCoordsBase[axis] = i + 1;
+        let idx1 = 0;
+        for (let d = 0; d < ndim; d++) {
+          idx1 += inCoordsBase[d]! * yStrides[d]!;
+        }
+        const y0 = Number(yData[idx0]);
+        const y1 = Number(yData[idx1]);
+        const dx_i = xValues[i + 1]! - xValues[i]!;
+        integral += 0.5 * (y0 + y1) * dx_i;
+      }
+      resultData[outIdx] = integral;
     }
-
-    resultData[outIdx] = integral;
   }
 
   if (outShape.length === 0) {
-    return resultData[0]!;
+    resultStorage.dispose();
+    return Number(resultData[0]!);
   }
 
-  return ArrayStorage.fromData(resultData, outShape, 'float64');
+  return resultStorage;
 }

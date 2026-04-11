@@ -6,6 +6,7 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import * as np from '../../src/full/index';
+import { hasFloat16 } from '../../src/common/dtype';
 import { checkNumPyAvailable, runNumPy } from './numpy-oracle';
 
 /** Extract numeric value from a result that may be NDArray or scalar */
@@ -71,7 +72,8 @@ import numpy as np
 result = np.cumsum(np.array([32000, 1000, 1000], dtype=np.int16)).tolist()
       `);
 
-      expect(r.tolist()).toEqual(npResult.value);
+      // cumsum promotes int16→int64 (BigInt); compare as numbers
+      expect(r.tolist().map(Number)).toEqual(npResult.value);
     });
 
     it('int32 sum promotes to avoid overflow', () => {
@@ -95,6 +97,26 @@ result = float(np.sum(np.full(1000, 1e35, dtype=np.float32)))
 
       const relErr = Math.abs(toNum(r) - npResult.value) / Math.abs(npResult.value);
       expect(relErr).toBeLessThan(1e-3);
+    });
+
+    it('float16 sum with large values', () => {
+      const r = np.sum(np.full([100], 60000, 'float16'));
+
+      const npResult = runNumPy(`
+import numpy as np
+result = float(np.sum(np.full(100, 60000, dtype=np.float16)))
+      `);
+
+      // NumPy float16 sum overflows to inf since float16 max is ~65504.
+      // With Float32Array fallback, our sum may not overflow (Float32Array
+      // can hold 6,000,000). This is expected Option A behavior.
+      if (npResult.value === Infinity) {
+        // Either we also overflow (native Float16Array) or we get a large finite value (fallback)
+        expect(toNum(r) === Infinity || toNum(r) > 65504).toBe(true);
+      } else {
+        const relErr = Math.abs(toNum(r) - npResult.value) / Math.abs(npResult.value);
+        expect(relErr).toBeLessThan(0.1);
+      }
     });
 
     it('float32 prod overflow to infinity', () => {
@@ -152,6 +174,24 @@ result = float(np.exp(np.float32(89)))
       `);
 
       expect(r.tolist()[0]).toBe(npResult.value);
+    });
+
+    it('exp(12) overflows to inf in float16', () => {
+      const r = np.exp(np.array([12], 'float16'));
+
+      const npResult = runNumPy(`
+import numpy as np
+result = float(np.exp(np.float16(12)))
+      `);
+
+      if (hasFloat16) {
+        expect(r.tolist()[0]).toBe(npResult.value);
+      } else {
+        // Without native Float16Array, exp(12) stays finite at float32 precision
+        const val = r.tolist()[0] as number;
+        expect(Number.isFinite(val)).toBe(true);
+        expect(val).toBeCloseTo(Math.exp(12), 0);
+      }
     });
 
     it('log(0) returns -inf', () => {
@@ -226,7 +266,11 @@ result = np.array([200.0, -200.0, 127.5, -128.5], dtype=np.float64).astype(np.in
       expect(r.tolist()).toEqual(npResult.value);
     });
 
-    it('float64 inf/nan to int32 matches NumPy', () => {
+    // NumPy float→int overflow is platform-dependent (UB on x86_64, saturation on ARM).
+    // See: https://github.com/numpy/numpy/issues/31013
+    const isArm = process.arch === 'arm64';
+
+    it.skipIf(!isArm)('float64 inf/nan to int32 matches NumPy', () => {
       const r = np.array([Infinity, -Infinity, NaN], 'float64').astype('int32');
 
       const npResult = runNumPy(`
@@ -237,7 +281,7 @@ result = np.array([np.inf, -np.inf, np.nan], dtype=np.float64).astype(np.int32).
       expect(r.tolist()).toEqual(npResult.value);
     });
 
-    it('float64 inf/nan to int8 matches NumPy', () => {
+    it.skipIf(!isArm)('float64 inf/nan to int8 matches NumPy', () => {
       const r = np.array([Infinity, -Infinity, NaN], 'float64').astype('int8');
 
       const npResult = runNumPy(`
@@ -248,7 +292,7 @@ result = np.array([np.inf, -np.inf, np.nan], dtype=np.float64).astype(np.int8).t
       expect(r.tolist()).toEqual(npResult.value);
     });
 
-    it('float64 inf/nan to uint8 matches NumPy', () => {
+    it.skipIf(!isArm)('float64 inf/nan to uint8 matches NumPy', () => {
       const r = np.array([Infinity, -Infinity, NaN], 'float64').astype('uint8');
 
       const npResult = runNumPy(`
@@ -259,7 +303,7 @@ result = np.array([np.inf, -np.inf, np.nan], dtype=np.float64).astype(np.uint8).
       expect(r.tolist()).toEqual(npResult.value);
     });
 
-    it('float64 very large value to int8 matches NumPy', () => {
+    it.skipIf(!isArm)('float64 very large value to int8 matches NumPy', () => {
       const r = np.array([1e20, -1e20], 'float64').astype('int8');
 
       const npResult = runNumPy(`
@@ -270,7 +314,7 @@ result = np.array([1e20, -1e20], dtype=np.float64).astype(np.int8).tolist()
       expect(r.tolist()).toEqual(npResult.value);
     });
 
-    it('float64 large value to int32 saturates', () => {
+    it.skipIf(!isArm)('float64 large value to int32 saturates', () => {
       const r = np.array([3e9, -3e9, 1e20], 'float64').astype('int32');
 
       const npResult = runNumPy(`
@@ -281,7 +325,7 @@ result = np.array([3e9, -3e9, 1e20], dtype=np.float64).astype(np.int32).tolist()
       expect(r.tolist()).toEqual(npResult.value);
     });
 
-    it('float64 to int64 with special values', () => {
+    it.skipIf(!isArm)('float64 to int64 with special values', () => {
       const r = np.array([Infinity, -Infinity, NaN, 1e20], 'float64').astype('int64');
 
       const npResult = runNumPy(`

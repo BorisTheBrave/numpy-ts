@@ -28,9 +28,15 @@ import {
   max_scalar_u16,
   max_scalar_u8,
 } from './bins/max.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+import {
+  wasmMalloc,
+  resetScratchAllocator,
+  resolveInputPtr,
+  f16InputToScratchF32,
+  f32OutputToF16Region,
+} from './runtime';
 import { ArrayStorage } from '../storage';
-import { promoteDTypes, type DType, type TypedArray } from '../dtype';
+import { effectiveDType, promoteDTypes, type DType, type TypedArray } from '../dtype';
 import { wasmConfig } from './config';
 
 const BASE_THRESHOLD = 64;
@@ -49,6 +55,7 @@ const binaryKernels: Partial<Record<DType, BinaryFn>> = {
   uint16: max_u16,
   int8: max_i8,
   uint8: max_u8,
+  float16: max_f32,
 };
 
 const scalarKernels: Partial<Record<DType, ScalarFn>> = {
@@ -62,12 +69,14 @@ const scalarKernels: Partial<Record<DType, ScalarFn>> = {
   uint16: max_scalar_u16,
   int8: max_scalar_i8,
   uint8: max_scalar_u8,
+  float16: max_scalar_f32,
 };
 
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
 const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   float64: Float64Array,
   float32: Float32Array,
+  float16: Float32Array,
   int64: BigInt64Array,
   uint64: BigUint64Array,
   int32: Int32Array,
@@ -80,29 +89,62 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
 
 export function wasmMax(a: ArrayStorage, b: ArrayStorage): ArrayStorage | null {
   if (!a.isCContiguous || !b.isCContiguous) return null;
+  // WASM kernels expect same-dtype inputs — bail on mixed dtypes
+  if (a.dtype !== b.dtype) return null;
+  // WASM kernel does not broadcast — sizes must match
+  if (a.size !== b.size) return null;
+
   const size = a.size;
   if (size < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const dtype = promoteDTypes(a.dtype, b.dtype);
+  const dtype = effectiveDType(promoteDTypes(a.dtype, b.dtype));
   const kernel = binaryKernels[dtype];
   const Ctor = ctorMap[dtype];
   if (!kernel || !Ctor) return null;
 
   const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  ensureMemory(size * bpe * 3);
-  resetAllocator();
+  const outBytes = size * bpe;
 
-  const aPtr = copyIn(a.data.subarray(a.offset, a.offset + size) as TypedArray);
-  const bPtr = copyIn(b.data.subarray(b.offset, b.offset + size) as TypedArray);
-  const outPtr = alloc(size * bpe);
-  kernel(aPtr, bPtr, outPtr, size);
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const outData = copyOut(
-    outPtr,
+  wasmConfig.wasmCallCount++;
+
+  const originalDtype = dtype;
+  resetScratchAllocator();
+
+  let aPtr: number;
+  let bPtr: number;
+  if (dtype === 'float16') {
+    aPtr = f16InputToScratchF32(a, size);
+    bPtr = f16InputToScratchF32(b, size);
+  } else {
+    aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, size, bpe);
+    bPtr = resolveInputPtr(b.data, b.isWasmBacked, b.wasmPtr, b.offset, size, bpe);
+  }
+
+  kernel(aPtr, bPtr, outRegion.ptr, size);
+
+  if (originalDtype === 'float16') {
+    const f16Region = f32OutputToF16Region(outRegion, size);
+    outRegion.release();
+    if (!f16Region) return null;
+    return ArrayStorage.fromWasmRegion(
+      Array.from(a.shape),
+      originalDtype,
+      f16Region,
+      size,
+      Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    );
+  }
+
+  return ArrayStorage.fromWasmRegion(
+    Array.from(a.shape),
+    dtype,
+    outRegion,
     size,
     Ctor as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
   );
-  return ArrayStorage.fromData(outData, Array.from(a.shape), dtype);
 }
 
 export function wasmMaxScalar(a: ArrayStorage, scalar: number): ArrayStorage | null {
@@ -110,23 +152,48 @@ export function wasmMaxScalar(a: ArrayStorage, scalar: number): ArrayStorage | n
   const size = a.size;
   if (size < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const dtype = a.dtype;
+  const dtype = effectiveDType(a.dtype);
   const kernel = scalarKernels[dtype];
   const Ctor = ctorMap[dtype];
   if (!kernel || !Ctor) return null;
 
   const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  ensureMemory(size * bpe * 2);
-  resetAllocator();
+  const outBytes = size * bpe;
 
-  const aPtr = copyIn(a.data.subarray(a.offset, a.offset + size) as TypedArray);
-  const outPtr = alloc(size * bpe);
-  kernel(aPtr, outPtr, size, scalar);
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const outData = copyOut(
-    outPtr,
+  wasmConfig.wasmCallCount++;
+
+  resetScratchAllocator();
+
+  let aPtr: number;
+  if (dtype === 'float16') {
+    aPtr = f16InputToScratchF32(a, size);
+  } else {
+    aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, size, bpe);
+  }
+
+  kernel(aPtr, outRegion.ptr, size, scalar);
+
+  if (dtype === 'float16') {
+    const f16Region = f32OutputToF16Region(outRegion, size);
+    outRegion.release();
+    if (!f16Region) return null;
+    return ArrayStorage.fromWasmRegion(
+      Array.from(a.shape),
+      dtype,
+      f16Region,
+      size,
+      Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    );
+  }
+
+  return ArrayStorage.fromWasmRegion(
+    Array.from(a.shape),
+    dtype,
+    outRegion,
     size,
     Ctor as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
   );
-  return ArrayStorage.fromData(outData, Array.from(a.shape), dtype);
 }

@@ -15,9 +15,15 @@ import {
   kron_i16,
   kron_i8,
 } from './bins/kron.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+import {
+  wasmMalloc,
+  resetScratchAllocator,
+  resolveInputPtr,
+  f16InputToScratchF32,
+  f32OutputToF16Region,
+} from './runtime';
 import { ArrayStorage } from '../storage';
-import { promoteDTypes, type DType, type TypedArray } from '../dtype';
+import { effectiveDType, promoteDTypes, type DType, type TypedArray } from '../dtype';
 
 import { wasmConfig } from './config';
 
@@ -46,6 +52,7 @@ const wasmKernels: Partial<Record<DType, WasmKronFn>> = {
   uint16: kron_i16,
   int8: kron_i8,
   uint8: kron_i8,
+  float16: kron_f32,
 };
 
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
@@ -62,6 +69,7 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   uint16: Uint16Array,
   int8: Int8Array,
   uint8: Uint8Array,
+  float16: Float32Array,
 };
 
 const complexFactor: Partial<Record<DType, number>> = {
@@ -86,40 +94,63 @@ export function wasmKron(a: ArrayStorage, b: ArrayStorage): ArrayStorage | null 
   const outCols = an * bn;
   if (outRows * outCols < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const resultDtype = promoteDTypes(a.dtype, b.dtype);
+  const resultDtype = effectiveDType(promoteDTypes(a.dtype, b.dtype));
   const kernel = wasmKernels[resultDtype];
   const Ctor = ctorMap[resultDtype];
   if (!kernel || !Ctor) return null;
 
   const factor = complexFactor[resultDtype] ?? 1;
-  const bytesPerElement = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = am * an * factor * bytesPerElement;
-  const bBytes = bm * bn * factor * bytesPerElement;
-  const outBytes = outRows * outCols * factor * bytesPerElement;
+  const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
+  const totalElements = outRows * outCols * factor;
+  const outBytes = totalElements * bpe;
+  const isF16 = resultDtype === 'float16';
 
-  ensureMemory(aBytes + bBytes + outBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const aData = a.data.subarray(
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
+
+  if (isF16) {
+    const aPtr = f16InputToScratchF32(a, am * an);
+    const bPtr = f16InputToScratchF32(b, bm * bn);
+    kernel(aPtr, bPtr, outRegion.ptr, am, an, bm, bn);
+    const f16Region = f32OutputToF16Region(outRegion, totalElements);
+    outRegion.release();
+    if (!f16Region) return null;
+    return ArrayStorage.fromWasmRegion(
+      [outRows, outCols],
+      resultDtype,
+      f16Region,
+      totalElements,
+      Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    );
+  }
+
+  const aPtr = resolveInputPtr(
+    a.data,
+    a.isWasmBacked,
+    a.wasmPtr,
     a.offset * factor,
-    a.offset * factor + am * an * factor
-  ) as TypedArray;
-  const bData = b.data.subarray(
+    am * an * factor,
+    bpe
+  );
+  const bPtr = resolveInputPtr(
+    b.data,
+    b.isWasmBacked,
+    b.wasmPtr,
     b.offset * factor,
-    b.offset * factor + bm * bn * factor
-  ) as TypedArray;
-
-  const aPtr = copyIn(aData);
-  const bPtr = copyIn(bData);
-  const outPtr = alloc(outBytes);
-
-  kernel(aPtr, bPtr, outPtr, am, an, bm, bn);
-
-  const outData = copyOut(
-    outPtr,
-    outRows * outCols * factor,
-    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+    bm * bn * factor,
+    bpe
   );
 
-  return ArrayStorage.fromData(outData, [outRows, outCols], resultDtype);
+  kernel(aPtr, bPtr, outRegion.ptr, am, an, bm, bn);
+
+  return ArrayStorage.fromWasmRegion(
+    [outRows, outCols],
+    resultDtype,
+    outRegion,
+    totalElements,
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+  );
 }

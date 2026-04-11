@@ -28,6 +28,125 @@ export fn copysign_f64(x1: [*]const f64, x2: [*]const f64, out: [*]f64, N: u32) 
     }
 }
 
+/// Element-wise copysign for f32, output f64: out[i] = copysign(x1[i], x2[i]).
+export fn copysign_f32(x1: [*]const f32, x2: [*]const f32, out: [*]f32, N: u32) void {
+    const sign_mask_32: u32 = @as(u32, 1) << 31;
+    const mag_mask_32: u32 = ~sign_mask_32;
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag = @as(u32, @bitCast(x1[i])) & mag_mask_32;
+        const sign = @as(u32, @bitCast(x2[i])) & sign_mask_32;
+        out[i] = @bitCast(mag | sign);
+    }
+}
+
+/// Float16 copysign via bit manipulation: (a & 0x7FFF) | (b & 0x8000).
+export fn copysign_f16(a: [*]const u16, b: [*]const u16, out: [*]u16, N: u32) void {
+    const val_mask: @Vector(8, u16) = @splat(0x7FFF);
+    const sign_mask: @Vector(8, u16) = @splat(0x8000);
+    const n8 = N & ~@as(u32, 7);
+    var i: u32 = 0;
+    while (i < n8) : (i += 8) {
+        const va = @as(*align(1) const @Vector(8, u16), @ptrCast(a + i)).*;
+        const vb = @as(*align(1) const @Vector(8, u16), @ptrCast(b + i)).*;
+        @as(*align(1) @Vector(8, u16), @ptrCast(out + i)).* = (va & val_mask) | (vb & sign_mask);
+    }
+    while (i < N) : (i += 1) out[i] = (a[i] & 0x7FFF) | (b[i] & 0x8000);
+}
+
+export fn copysign_scalar_f16(a: [*]const u16, out: [*]u16, N: u32, scalar_sign: u32) void {
+    const sign_bit: u16 = if (scalar_sign != 0) 0x8000 else 0;
+    const val_mask: @Vector(8, u16) = @splat(0x7FFF);
+    const sign_vec: @Vector(8, u16) = @splat(sign_bit);
+    const n8 = N & ~@as(u32, 7);
+    var i: u32 = 0;
+    while (i < n8) : (i += 8) {
+        const v = @as(*align(1) const @Vector(8, u16), @ptrCast(a + i)).*;
+        @as(*align(1) @Vector(8, u16), @ptrCast(out + i)).* = (v & val_mask) | sign_vec;
+    }
+    while (i < N) : (i += 1) out[i] = (a[i] & 0x7FFF) | sign_bit;
+}
+
+/// Element-wise copysign for i64, output is f64.
+export fn copysign_i64(x1: [*]const i64, x2: [*]const i64, out: [*]f64, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f64 = @abs(@as(f64, @floatFromInt(x1[i])));
+        const sign: f64 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for u64, output is f64.
+export fn copysign_u64(x1: [*]const u64, x2: [*]const u64, out: [*]f64, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f64 = @as(f64, @floatFromInt(x1[i]));
+        const sign: f64 = if (x2[i] > 0) 1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for i32, output is f64.
+export fn copysign_i32(x1: [*]const i32, x2: [*]const i32, out: [*]f64, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f64 = @abs(@as(f64, @floatFromInt(x1[i])));
+        const sign: f64 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for u32, output is f64.
+export fn copysign_u32(x1: [*]const u32, x2: [*]const u32, out: [*]f64, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f64 = @as(f64, @floatFromInt(x1[i]));
+        const sign: f64 = if (x2[i] > 0) 1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for i16 → f32 output (matches NumPy: int16→float32).
+export fn copysign_i16(x1: [*]const i16, x2: [*]const i16, out: [*]f32, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f32 = @abs(@as(f32, @floatFromInt(x1[i])));
+        const sign: f32 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for u16 → f32 output (matches NumPy: uint16→float32).
+export fn copysign_u16(x1: [*]const u16, x2: [*]const u16, out: [*]f32, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f32 = @as(f32, @floatFromInt(x1[i]));
+        const sign: f32 = if (x2[i] > 0) 1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for i8 → f32 output (TS downcasts to f16; matches NumPy: int8→float16).
+export fn copysign_i8(x1: [*]const i8, x2: [*]const i8, out: [*]f32, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f32 = @abs(@as(f32, @floatFromInt(x1[i])));
+        const sign: f32 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
+/// Element-wise copysign for u8 → f32 output (TS downcasts to f16; matches NumPy: uint8→float16).
+export fn copysign_u8(x1: [*]const u8, x2: [*]const u8, out: [*]f32, N: u32) void {
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        const mag: f32 = @as(f32, @floatFromInt(x1[i]));
+        const sign: f32 = if (x2[i] > 0) 1.0 else 0.0;
+        out[i] = sign * mag;
+    }
+}
+
 /// Element-wise copysign scalar for f64 using 2-wide SIMD: out[i] = copysign(x1[i], scalar).
 /// Uses bitwise manipulation to combine magnitude of x1 with sign of scalar.
 export fn copysign_scalar_f64(x1: [*]const f64, out: [*]f64, N: u32, scalar: f64) void {
@@ -46,43 +165,19 @@ export fn copysign_scalar_f64(x1: [*]const f64, out: [*]f64, N: u32, scalar: f64
     }
 }
 
-/// Element-wise copysign for f32, output f64: out[i] = copysign(x1[i], x2[i]).
-export fn copysign_f32(x1: [*]const f32, x2: [*]const f32, out: [*]f64, N: u32) void {
-    const sign_mask_32: u32 = @as(u32, 1) << 31;
-    const mag_mask_32: u32 = ~sign_mask_32;
-    var i: u32 = 0;
-    while (i < N) : (i += 1) {
-        const mag = @as(u32, @bitCast(x1[i])) & mag_mask_32;
-        const sign = @as(u32, @bitCast(x2[i])) & sign_mask_32;
-        out[i] = @as(f64, @as(f32, @bitCast(mag | sign)));
-    }
-}
-
 /// Element-wise copysign scalar for f32, output f64: out[i] = copysign(x1[i], scalar).
-export fn copysign_scalar_f32(x1: [*]const f32, out: [*]f64, N: u32, scalar: f32) void {
+export fn copysign_scalar_f32(x1: [*]const f32, out: [*]f32, N: u32, scalar: f32) void {
     const sign_mask_32: u32 = @as(u32, 1) << 31;
     const mag_mask_32: u32 = ~sign_mask_32;
     const sign_bit = @as(u32, @bitCast(scalar)) & sign_mask_32;
     var i: u32 = 0;
     while (i < N) : (i += 1) {
         const mag = @as(u32, @bitCast(x1[i])) & mag_mask_32;
-        out[i] = @as(f64, @as(f32, @bitCast(mag | sign_bit)));
+        out[i] = @bitCast(mag | sign_bit);
     }
 }
 
-/// Element-wise copysign for i64, scalar loop (no i64x2 compare in WASM SIMD).
-/// Output is f64.
-export fn copysign_i64(x1: [*]const i64, x2: [*]const i64, out: [*]f64, N: u32) void {
-    var i: u32 = 0;
-    while (i < N) : (i += 1) {
-        const mag: f64 = @abs(@as(f64, @floatFromInt(x1[i])));
-        const sign: f64 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
-        out[i] = sign * mag;
-    }
-}
-
-/// Element-wise copysign scalar for i64, scalar loop (no i64x2 compare in WASM SIMD).
-/// Output is f64.
+/// Element-wise copysign for i64 scalar, output is f64.
 export fn copysign_scalar_i64(x1: [*]const i64, out: [*]f64, N: u32, scalar: i64) void {
     const sign: f64 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
     var i: u32 = 0;
@@ -91,17 +186,16 @@ export fn copysign_scalar_i64(x1: [*]const i64, out: [*]f64, N: u32, scalar: i64
     }
 }
 
-/// Element-wise copysign for i32, output f64: out[i] = copysign(x1[i], x2[i]).
-export fn copysign_i32(x1: [*]const i32, x2: [*]const i32, out: [*]f64, N: u32) void {
+/// Element-wise copysign for u64 scalar, output is f64.
+export fn copysign_scalar_u64(x1: [*]const u64, out: [*]f64, N: u32, scalar: f64) void {
+    const sign: f64 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
     var i: u32 = 0;
     while (i < N) : (i += 1) {
-        const mag: f64 = @abs(@as(f64, @floatFromInt(x1[i])));
-        const sign: f64 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
-        out[i] = sign * mag;
+        out[i] = sign * @as(f64, @floatFromInt(x1[i]));
     }
 }
 
-/// Element-wise copysign scalar for i32, output f64: out[i] = copysign(x1[i], scalar).
+/// Element-wise copysign for i32 scalar, output is f64.
 export fn copysign_scalar_i32(x1: [*]const i32, out: [*]f64, N: u32, scalar: i32) void {
     const sign: f64 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
     var i: u32 = 0;
@@ -110,41 +204,48 @@ export fn copysign_scalar_i32(x1: [*]const i32, out: [*]f64, N: u32, scalar: i32
     }
 }
 
-/// Element-wise copysign for i16, output f64: out[i] = copysign(x1[i], x2[i]).
-export fn copysign_i16(x1: [*]const i16, x2: [*]const i16, out: [*]f64, N: u32) void {
-    var i: u32 = 0;
-    while (i < N) : (i += 1) {
-        const mag: f64 = @abs(@as(f64, @floatFromInt(x1[i])));
-        const sign: f64 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
-        out[i] = sign * mag;
-    }
-}
-
-/// Element-wise copysign scalar for i16, output f64: out[i] = copysign(x1[i], scalar).
-export fn copysign_scalar_i16(x1: [*]const i16, out: [*]f64, N: u32, scalar: i16) void {
+/// Element-wise copysign for u32 scalar, output is f64.
+export fn copysign_scalar_u32(x1: [*]const u32, out: [*]f64, N: u32, scalar: f64) void {
     const sign: f64 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
     var i: u32 = 0;
     while (i < N) : (i += 1) {
-        out[i] = sign * @abs(@as(f64, @floatFromInt(x1[i])));
+        out[i] = sign * @as(f64, @floatFromInt(x1[i]));
     }
 }
 
-/// Element-wise copysign for i8, output f64: out[i] = copysign(x1[i], x2[i]).
-export fn copysign_i8(x1: [*]const i8, x2: [*]const i8, out: [*]f64, N: u32) void {
+/// Element-wise copysign for i16 scalar → f32 output.
+export fn copysign_scalar_i16(x1: [*]const i16, out: [*]f32, N: u32, scalar: i16) void {
+    const sign: f32 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
     var i: u32 = 0;
     while (i < N) : (i += 1) {
-        const mag: f64 = @abs(@as(f64, @floatFromInt(x1[i])));
-        const sign: f64 = if (x2[i] > 0) 1.0 else if (x2[i] < 0) -1.0 else 0.0;
-        out[i] = sign * mag;
+        out[i] = sign * @abs(@as(f32, @floatFromInt(x1[i])));
     }
 }
 
-/// Element-wise copysign scalar for i8, output f64: out[i] = copysign(x1[i], scalar).
-export fn copysign_scalar_i8(x1: [*]const i8, out: [*]f64, N: u32, scalar: i8) void {
-    const sign: f64 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
+/// Element-wise copysign for u16 scalar → f32 output.
+export fn copysign_scalar_u16(x1: [*]const u16, out: [*]f32, N: u32, scalar: f32) void {
+    const sign: f32 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
     var i: u32 = 0;
     while (i < N) : (i += 1) {
-        out[i] = sign * @abs(@as(f64, @floatFromInt(x1[i])));
+        out[i] = sign * @as(f32, @floatFromInt(x1[i]));
+    }
+}
+
+/// Element-wise copysign for i8 scalar → f32 output (TS downcasts to f16).
+export fn copysign_scalar_i8(x1: [*]const i8, out: [*]f32, N: u32, scalar: i8) void {
+    const sign: f32 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        out[i] = sign * @abs(@as(f32, @floatFromInt(x1[i])));
+    }
+}
+
+/// Element-wise copysign for u8 scalar → f32 output (TS downcasts to f16).
+export fn copysign_scalar_u8(x1: [*]const u8, out: [*]f32, N: u32, scalar: f32) void {
+    const sign: f32 = if (scalar > 0) 1.0 else if (scalar < 0) -1.0 else 0.0;
+    var i: u32 = 0;
+    while (i < N) : (i += 1) {
+        out[i] = sign * @as(f32, @floatFromInt(x1[i]));
     }
 }
 
@@ -186,12 +287,12 @@ test "copysign_i32 basic" {
 test "copysign_scalar_i8 basic" {
     const testing = @import("std").testing;
     const x1 = [_]i8{ 5, -3, 0, 7 };
-    var out: [4]f64 = undefined;
+    var out: [4]f32 = undefined;
     copysign_scalar_i8(&x1, &out, 4, -1);
-    try testing.expectApproxEqAbs(out[0], -5.0, 1e-10);
-    try testing.expectApproxEqAbs(out[1], -3.0, 1e-10);
-    try testing.expectApproxEqAbs(out[2], 0.0, 1e-10);
-    try testing.expectApproxEqAbs(out[3], -7.0, 1e-10);
+    try testing.expectApproxEqAbs(out[0], -5.0, 1e-5);
+    try testing.expectApproxEqAbs(out[1], -3.0, 1e-5);
+    try testing.expectApproxEqAbs(out[2], 0.0, 1e-5);
+    try testing.expectApproxEqAbs(out[3], -7.0, 1e-5);
 }
 
 test "copysign_f64 SIMD boundary N=3" {
@@ -209,7 +310,7 @@ test "copysign_f32 basic" {
     const testing = @import("std").testing;
     const x1 = [_]f32{ 1.0, -2.0, 3.0 };
     const x2 = [_]f32{ -1.0, 1.0, 1.0 };
-    var out: [3]f64 = undefined;
+    var out: [3]f32 = undefined;
     copysign_f32(&x1, &x2, &out, 3);
     try testing.expectApproxEqAbs(out[0], -1.0, 1e-5);
     try testing.expectApproxEqAbs(out[1], 2.0, 1e-5);
@@ -242,11 +343,11 @@ test "copysign_i16 basic" {
     const testing = @import("std").testing;
     const x1 = [_]i16{ 100, -200, 300 };
     const x2 = [_]i16{ -1, -1, 1 };
-    var out: [3]f64 = undefined;
+    var out: [3]f32 = undefined;
     copysign_i16(&x1, &x2, &out, 3);
-    try testing.expectApproxEqAbs(out[0], -100.0, 1e-10);
-    try testing.expectApproxEqAbs(out[1], -200.0, 1e-10);
-    try testing.expectApproxEqAbs(out[2], 300.0, 1e-10);
+    try testing.expectApproxEqAbs(out[0], -100.0, 1e-5);
+    try testing.expectApproxEqAbs(out[1], -200.0, 1e-5);
+    try testing.expectApproxEqAbs(out[2], 300.0, 1e-5);
 }
 
 test "copysign_f64 SIMD boundary N=3 remainder" {
@@ -265,7 +366,7 @@ test "copysign_f32 various signs" {
     const testing = @import("std").testing;
     const x1 = [_]f32{ 5.0, -3.0, 7.0, -1.0, 0.0 };
     const x2 = [_]f32{ -1.0, -1.0, 1.0, 1.0, 1.0 };
-    var out: [5]f64 = undefined;
+    var out: [5]f32 = undefined;
     copysign_f32(&x1, &x2, &out, 5);
     try testing.expectApproxEqAbs(out[0], -5.0, 1e-5);
     try testing.expectApproxEqAbs(out[1], -3.0, 1e-5);
@@ -333,24 +434,24 @@ test "copysign_i16 sign combinations" {
     const testing = @import("std").testing;
     const x1 = [_]i16{ 50, -60, 70, -80 };
     const x2 = [_]i16{ 1, -1, -1, 1 };
-    var out: [4]f64 = undefined;
+    var out: [4]f32 = undefined;
     copysign_i16(&x1, &x2, &out, 4);
-    try testing.expectApproxEqAbs(out[0], 50.0, 1e-10);
-    try testing.expectApproxEqAbs(out[1], -60.0, 1e-10);
-    try testing.expectApproxEqAbs(out[2], -70.0, 1e-10);
-    try testing.expectApproxEqAbs(out[3], 80.0, 1e-10);
+    try testing.expectApproxEqAbs(out[0], 50.0, 1e-5);
+    try testing.expectApproxEqAbs(out[1], -60.0, 1e-5);
+    try testing.expectApproxEqAbs(out[2], -70.0, 1e-5);
+    try testing.expectApproxEqAbs(out[3], 80.0, 1e-5);
 }
 
 test "copysign_i8 sign combinations" {
     const testing = @import("std").testing;
     const x1 = [_]i8{ 5, -3, 7, -1 };
     const x2 = [_]i8{ -1, 1, -1, 1 };
-    var out: [4]f64 = undefined;
+    var out: [4]f32 = undefined;
     copysign_i8(&x1, &x2, &out, 4);
-    try testing.expectApproxEqAbs(out[0], -5.0, 1e-10);
-    try testing.expectApproxEqAbs(out[1], 3.0, 1e-10);
-    try testing.expectApproxEqAbs(out[2], -7.0, 1e-10);
-    try testing.expectApproxEqAbs(out[3], 1.0, 1e-10);
+    try testing.expectApproxEqAbs(out[0], -5.0, 1e-5);
+    try testing.expectApproxEqAbs(out[1], 3.0, 1e-5);
+    try testing.expectApproxEqAbs(out[2], -7.0, 1e-5);
+    try testing.expectApproxEqAbs(out[3], 1.0, 1e-5);
 }
 
 test "copysign_scalar_f64 with negative zero" {
@@ -371,7 +472,7 @@ test "copysign_scalar_f64 with negative zero" {
 test "copysign_scalar_f32 positive scalar" {
     const testing = @import("std").testing;
     const x1 = [_]f32{ -5.0, 3.0, -1.0 };
-    var out: [3]f64 = undefined;
+    var out: [3]f32 = undefined;
     copysign_scalar_f32(&x1, &out, 3, 1.0);
     try testing.expectApproxEqAbs(out[0], 5.0, 1e-5);
     try testing.expectApproxEqAbs(out[1], 3.0, 1e-5);
@@ -391,9 +492,105 @@ test "copysign_scalar_i64 negative scalar" {
 test "copysign_scalar_i16 positive scalar" {
     const testing = @import("std").testing;
     const x1 = [_]i16{ -100, 200, -300 };
-    var out: [3]f64 = undefined;
+    var out: [3]f32 = undefined;
     copysign_scalar_i16(&x1, &out, 3, 1);
-    try testing.expectApproxEqAbs(out[0], 100.0, 1e-10);
-    try testing.expectApproxEqAbs(out[1], 200.0, 1e-10);
-    try testing.expectApproxEqAbs(out[2], 300.0, 1e-10);
+    try testing.expectApproxEqAbs(out[0], 100.0, 1e-5);
+    try testing.expectApproxEqAbs(out[1], 200.0, 1e-5);
+    try testing.expectApproxEqAbs(out[2], 300.0, 1e-5);
+}
+
+test "copysign_f16 basic" {
+    const testing = @import("std").testing;
+    // copysign(2.0, -1.0) = -2.0, copysign(-2.0, 1.0) = 2.0
+    // 2.0=0x4000, -1.0=0xBC00, -2.0=0xC000, 1.0=0x3C00
+    const a = [_]u16{ 0x4000, 0xC000, 0x3C00 };
+    const b = [_]u16{ 0xBC00, 0x3C00, 0xBC00 };
+    var out: [3]u16 = undefined;
+    copysign_f16(&a, &b, &out, 3);
+    try testing.expectEqual(out[0], 0xC000); // mag 2.0, sign -1.0 = -2.0
+    try testing.expectEqual(out[1], 0x4000); // mag 2.0, sign 1.0 = 2.0
+    try testing.expectEqual(out[2], 0xBC00); // mag 1.0, sign -1.0 = -1.0
+}
+
+test "copysign_scalar_f16 basic" {
+    const testing = @import("std").testing;
+    // copysign([2.0, -1.0], negative_sign) -> [-2.0, -1.0]
+    const a = [_]u16{ 0x4000, 0xBC00 };
+    var out: [2]u16 = undefined;
+    copysign_scalar_f16(&a, &out, 2, 1); // scalar_sign=1 means negative
+    try testing.expectEqual(out[0], 0xC000); // -2.0
+    try testing.expectEqual(out[1], 0xBC00); // -1.0
+    // scalar_sign=0 means positive
+    copysign_scalar_f16(&a, &out, 2, 0);
+    try testing.expectEqual(out[0], 0x4000); // 2.0
+    try testing.expectEqual(out[1], 0x3C00); // 1.0
+}
+
+test "copysign_u64 basic" {
+    const testing = @import("std").testing;
+    // u64 values: mag=5, sign source 0 means sign=0
+    const x1 = [_]u64{5};
+    const x2 = [_]u64{3};
+    var out: [1]f64 = undefined;
+    copysign_u64(&x1, &x2, &out, 1);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-10);
+}
+
+test "copysign_u32 basic" {
+    const testing = @import("std").testing;
+    const x1 = [_]u32{5};
+    const x2 = [_]u32{3};
+    var out: [1]f64 = undefined;
+    copysign_u32(&x1, &x2, &out, 1);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-10);
+}
+
+test "copysign_u16 basic" {
+    const testing = @import("std").testing;
+    const x1 = [_]u16{5};
+    const x2 = [_]u16{3};
+    var out: [1]f32 = undefined;
+    copysign_u16(&x1, &x2, &out, 1);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-5);
+}
+
+test "copysign_u8 basic" {
+    const testing = @import("std").testing;
+    const x1 = [_]u8{5};
+    const x2 = [_]u8{3};
+    var out: [1]f32 = undefined;
+    copysign_u8(&x1, &x2, &out, 1);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-5);
+}
+
+test "copysign_scalar_u64 positive scalar" {
+    const testing = @import("std").testing;
+    const x1 = [_]u64{5};
+    var out: [1]f64 = undefined;
+    copysign_scalar_u64(&x1, &out, 1, 1.0);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-10);
+}
+
+test "copysign_scalar_u32 positive scalar" {
+    const testing = @import("std").testing;
+    const x1 = [_]u32{5};
+    var out: [1]f64 = undefined;
+    copysign_scalar_u32(&x1, &out, 1, 1.0);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-10);
+}
+
+test "copysign_scalar_u16 positive scalar" {
+    const testing = @import("std").testing;
+    const x1 = [_]u16{5};
+    var out: [1]f32 = undefined;
+    copysign_scalar_u16(&x1, &out, 1, 1.0);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-5);
+}
+
+test "copysign_scalar_u8 positive scalar" {
+    const testing = @import("std").testing;
+    const x1 = [_]u8{5};
+    var out: [1]f32 = undefined;
+    copysign_scalar_u8(&x1, &out, 1, 1.0);
+    try testing.expectApproxEqAbs(out[0], 5.0, 1e-5);
 }

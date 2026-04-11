@@ -9,20 +9,33 @@
  * dispatching each 2D slice to WASM.
  */
 
+import * as floatBase from './bins/matmul_float.wasm';
+import * as floatRelaxed from './bins/matmul_float-relaxed.wasm';
+import { matmul_i64, matmul_i32, matmul_i16, matmul_i8 } from './bins/matmul_int.wasm';
+import { useRelaxedKernels } from './detect';
 import {
-  matmul_f64,
-  matmul_f32,
-  matmul_c128,
-  matmul_c64,
-  matmul_i64,
-  matmul_i32,
-  matmul_i16,
-  matmul_i8,
-} from './bins/matmul.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+  wasmMalloc,
+  resetScratchAllocator,
+  resolveTypedArrayPtr,
+  scratchAlloc,
+  f32OutputToF16Region,
+} from './runtime';
 import { ArrayStorage } from '../storage';
-import { promoteDTypes, type DType, type TypedArray } from '../dtype';
+import {
+  effectiveDType,
+  isComplexDType,
+  promoteDTypes,
+  type DType,
+  type TypedArray,
+} from '../dtype';
 import { wasmConfig } from './config';
+
+// Resolve float kernel module once — relaxed if supported, baseline otherwise.
+// Safe: .wasm.ts modules use lazy init(), importing doesn't instantiate.
+let _float: typeof floatBase | null = null;
+function float(): typeof floatBase {
+  return (_float ??= useRelaxedKernels() ? floatRelaxed : floatBase);
+}
 
 // Minimum total elements (M*K + K*N) for WASM to be worth the copy overhead.
 const BASE_THRESHOLD = 256;
@@ -36,14 +49,23 @@ type WasmMatmulFn = (
   K: number
 ) => void;
 
+type WasmComplexMatmulFn = (
+  aPtr: number,
+  bPtr: number,
+  cPtr: number,
+  M: number,
+  N: number,
+  K: number,
+  scratchPtr: number
+) => void;
+
 // Dtype -> WASM kernel function
 // Signed and unsigned integer types share the same kernel per bit-width
 // (wrapping add/mul produce identical bits regardless of sign interpretation).
+// Complex types use Gauss-trick kernels (3 real matmuls) — see complexKernels.
 const wasmKernels: Partial<Record<DType, WasmMatmulFn>> = {
-  float64: matmul_f64,
-  float32: matmul_f32,
-  complex128: matmul_c128,
-  complex64: matmul_c64,
+  float64: (...a) => float().matmul_f64(...a),
+  float32: (...a) => float().matmul_f32(...a),
   int64: matmul_i64,
   uint64: matmul_i64,
   int32: matmul_i32,
@@ -52,6 +74,14 @@ const wasmKernels: Partial<Record<DType, WasmMatmulFn>> = {
   uint16: matmul_i16,
   int8: matmul_i8,
   uint8: matmul_i8,
+  float16: (...a) => float().matmul_f32(...a),
+};
+
+// Complex types: deinterleave → 3 real matmuls (Gauss trick) → combine + reinterleave.
+// Takes an extra scratch pointer. ~30-40% faster than the old interleaved kernels.
+const complexKernels: Partial<Record<DType, WasmComplexMatmulFn>> = {
+  complex64: (...a) => float().matmul_c64(...a),
+  complex128: (...a) => float().matmul_c128(...a),
 };
 
 // Dtype -> TypedArray constructor for the underlying data
@@ -71,6 +101,7 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   uint16: Uint16Array,
   int8: Int8Array,
   uint8: Uint8Array,
+  float16: Float32Array,
 };
 
 // Complex types store 2 floats per element
@@ -80,37 +111,47 @@ const complexFactor: Partial<Record<DType, number>> = {
 };
 
 /**
- * Run a single 2D matmul via WASM.
+ * Run a single 2D matmul via WASM (real / integer types).
+ * Writes result into outPtr (must be pre-allocated in persistent or scratch space).
  */
-function wasmMatmul2D(
+function wasmMatmul2DInto(
   kernel: WasmMatmulFn,
+  aData: TypedArray,
+  bData: TypedArray,
+  outPtr: number,
+  M: number,
+  K: number,
+  N: number
+): void {
+  resetScratchAllocator();
+  const aPtr = resolveTypedArrayPtr(aData);
+  const bPtr = resolveTypedArrayPtr(bData);
+  kernel(aPtr, bPtr, outPtr, M, N, K);
+}
+
+/**
+ * Run a single 2D complex matmul via Gauss-trick WASM kernel.
+ * Writes result into outPtr. Uses scratch for intermediates.
+ */
+function wasmMatmul2DComplexInto(
+  kernel: WasmComplexMatmulFn,
   Ctor: AnyTypedArrayCtor,
   aData: TypedArray,
   bData: TypedArray,
+  outPtr: number,
   M: number,
   K: number,
-  N: number,
-  factor: number = 1
-): TypedArray {
-  const bytesPerElement = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = M * K * factor * bytesPerElement;
-  const bBytes = K * N * factor * bytesPerElement;
-  const outBytes = M * N * factor * bytesPerElement;
+  N: number
+): void {
+  const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
+  const scratchElements = 2 * M * K + 2 * K * N + 3 * M * N;
+  const scratchBytes = scratchElements * bpe;
 
-  ensureMemory(aBytes + bBytes + outBytes);
-  resetAllocator();
-
-  const aPtr = copyIn(aData);
-  const bPtr = copyIn(bData);
-  const outPtr = alloc(outBytes);
-
-  kernel(aPtr, bPtr, outPtr, M, N, K);
-
-  return copyOut(
-    outPtr,
-    M * N * factor,
-    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
-  );
+  resetScratchAllocator();
+  const aPtr = resolveTypedArrayPtr(aData);
+  const bPtr = resolveTypedArrayPtr(bData);
+  const scratchPtr = scratchAlloc(scratchBytes);
+  kernel(aPtr, bPtr, outPtr, M, N, K, scratchPtr);
 }
 
 /**
@@ -123,23 +164,29 @@ export function wasmMatmul(a: ArrayStorage, b: ArrayStorage): ArrayStorage | nul
   if (a.ndim === 0 || b.ndim === 0) return null;
 
   // Determine the output dtype
-  const resultDtype = promoteDTypes(a.dtype, b.dtype);
+  const resultDtype = effectiveDType(promoteDTypes(a.dtype, b.dtype));
 
   // Bool: no WASM kernel
   if (resultDtype === 'bool') return null;
 
+  // Mixed real/complex: WASM complex kernel expects both inputs interleaved
+  // TODO: support mixed dtypes by upcasting here
+  if (isComplexDType(resultDtype) && a.dtype !== b.dtype) return null;
+
   const workDtype: DType = resultDtype;
 
   const kernel = wasmKernels[workDtype];
+  const gaussKernel = complexKernels[workDtype];
   const Ctor = ctorMap[workDtype];
 
   // Can't handle: no WASM kernel, or non-contiguous
-  if (!kernel || !Ctor || !a.isCContiguous || !b.isCContiguous) {
+  if ((!kernel && !gaussKernel) || !Ctor || !a.isCContiguous || !b.isCContiguous) {
     return null;
   }
 
   // Complex types store 2 floats per element; real types store 1
   const factor = complexFactor[workDtype] ?? 1;
+  const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
 
   // Handle 1D promotion (same as core matmul)
   const aWas1D = a.ndim === 1;
@@ -165,18 +212,66 @@ export function wasmMatmul(a: ArrayStorage, b: ArrayStorage): ArrayStorage | nul
   }
 
   // Get contiguous data in the working dtype
-  const aData = getContiguousData(a, workDtype, factor);
-  const bData = getContiguousData(b, workDtype, factor);
+  const isF16 = workDtype === 'float16';
+  let aData = getContiguousData(a, workDtype, factor);
+  let bData = getContiguousData(b, workDtype, factor);
+  if (isF16) {
+    aData = new Float32Array(aData as unknown as ArrayLike<number>) as unknown as TypedArray;
+    bData = new Float32Array(bData as unknown as ArrayLike<number>) as unknown as TypedArray;
+  }
 
   // --- Pure 2D case ---
   if (aNdim === 2 && bNdim === 2) {
-    const outData = wasmMatmul2D(kernel, Ctor, aData, bData, M, K, N, factor);
+    const outElements = M * N * factor;
+    const outBytes = outElements * bpe;
+    const outRegion = wasmMalloc(outBytes);
+    if (!outRegion) return null;
+
+    wasmConfig.wasmCallCount++;
+
+    if (gaussKernel) {
+      wasmMatmul2DComplexInto(gaussKernel, Ctor, aData, bData, outRegion.ptr, M, K, N);
+    } else {
+      wasmMatmul2DInto(kernel!, aData, bData, outRegion.ptr, M, K, N);
+    }
+
+    if (isF16) {
+      let outShape: number[];
+      if (aWas1D && bWas1D) outShape = [];
+      else if (aWas1D) outShape = [N];
+      else if (bWas1D) outShape = [M];
+      else outShape = [M, N];
+      const f16Region = f32OutputToF16Region(outRegion, outElements);
+      outRegion.release();
+      if (!f16Region) return null;
+      return ArrayStorage.fromWasmRegion(
+        outShape,
+        workDtype,
+        f16Region,
+        outElements,
+        Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+      );
+    }
+
     let outShape: number[];
     if (aWas1D && bWas1D) outShape = [];
     else if (aWas1D) outShape = [N];
     else if (bWas1D) outShape = [M];
     else outShape = [M, N];
-    return ArrayStorage.fromData(outData, outShape, workDtype);
+
+    const result = ArrayStorage.fromWasmRegion(
+      outShape.length === 0 ? [M, N] : outShape,
+      workDtype,
+      outRegion,
+      outElements,
+      Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+    );
+
+    // For scalar/1D results, reshape
+    if (aWas1D && bWas1D) return reshapeStorage(result, []);
+    if (aWas1D) return reshapeStorage(result, [N]);
+    if (bWas1D) return reshapeStorage(result, [M]);
+    return result;
   }
 
   // --- Batched ND case ---
@@ -188,7 +283,13 @@ export function wasmMatmul(a: ArrayStorage, b: ArrayStorage): ArrayStorage | nul
   const sliceA = M * K * factor;
   const sliceB = K * N * factor;
   const sliceOut = M * N * factor;
-  const resultData = new Ctor(batchSize * sliceOut);
+  const totalOut = batchSize * sliceOut;
+  const outBytes = totalOut * bpe;
+
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
+
+  wasmConfig.wasmCallCount++;
 
   for (let bi = 0; bi < batchSize; bi++) {
     const batchIdx = flatToBatchMultiIndex(bi, batchShape);
@@ -201,23 +302,41 @@ export function wasmMatmul(a: ArrayStorage, b: ArrayStorage): ArrayStorage | nul
     const aSliceData = aData.subarray(aOff, aOff + sliceA) as TypedArray;
     const bSliceData = bData.subarray(bOff, bOff + sliceB) as TypedArray;
 
-    const sliceResult = wasmMatmul2D(kernel, Ctor, aSliceData, bSliceData, M, K, N, factor);
+    const sliceOutPtr = outRegion.ptr + bi * sliceOut * bpe;
 
-    new Uint8Array(
-      (resultData as TypedArray).buffer,
-      bi * sliceOut * (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT,
-      (sliceResult as TypedArray).byteLength
-    ).set(
-      new Uint8Array(
-        (sliceResult as TypedArray).buffer,
-        (sliceResult as TypedArray).byteOffset,
-        (sliceResult as TypedArray).byteLength
-      )
-    );
+    if (gaussKernel) {
+      wasmMatmul2DComplexInto(gaussKernel, Ctor, aSliceData, bSliceData, sliceOutPtr, M, K, N);
+    } else {
+      wasmMatmul2DInto(kernel!, aSliceData, bSliceData, sliceOutPtr, M, K, N);
+    }
   }
 
   const outShape = [...batchShape, M, N];
-  const result = ArrayStorage.fromData(resultData as TypedArray, outShape, workDtype);
+
+  if (isF16) {
+    const f16Region = f32OutputToF16Region(outRegion, totalOut);
+    outRegion.release();
+    if (!f16Region) return null;
+    const result = ArrayStorage.fromWasmRegion(
+      outShape,
+      workDtype,
+      f16Region,
+      totalOut,
+      Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    );
+    if (aWas1D && bWas1D) return reshapeStorage(result, [...batchShape]);
+    if (aWas1D) return reshapeStorage(result, [...batchShape, N]);
+    if (bWas1D) return reshapeStorage(result, [...batchShape, M]);
+    return result;
+  }
+
+  const result = ArrayStorage.fromWasmRegion(
+    outShape,
+    workDtype,
+    outRegion,
+    totalOut,
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+  );
 
   if (aWas1D && bWas1D) return reshapeStorage(result, [...batchShape]);
   if (aWas1D) return reshapeStorage(result, [...batchShape, N]);
@@ -252,7 +371,21 @@ function getContiguousData(storage: ArrayStorage, targetDtype: DType, factor: nu
 }
 
 function reshapeStorage(storage: ArrayStorage, newShape: number[]): ArrayStorage {
-  return ArrayStorage.fromData(storage.data, newShape, storage.dtype);
+  // Compute C-contiguous strides for the new shape
+  const strides = new Array(newShape.length);
+  let stride = 1;
+  for (let i = newShape.length - 1; i >= 0; i--) {
+    strides[i] = stride;
+    stride *= newShape[i]!;
+  }
+  return ArrayStorage.fromDataShared(
+    storage.data,
+    newShape,
+    storage.dtype,
+    strides,
+    0,
+    storage.wasmRegion
+  );
 }
 
 function broadcastBatchShapes(a: number[], b: number[]): number[] {

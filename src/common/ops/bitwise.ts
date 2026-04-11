@@ -10,7 +10,23 @@
 
 import { ArrayStorage } from '../storage';
 import { isBigIntDType, isIntegerDType, promoteDTypes, DType } from '../dtype';
+
+function boolToInt8(a: ArrayStorage): ArrayStorage {
+  const result = ArrayStorage.empty(Array.from(a.shape), 'int8');
+  const src = a.data as Uint8Array;
+  const dst = result.data as Int8Array;
+  const off = a.offset;
+  for (let i = 0; i < a.size; i++) dst[i] = src[off + i]!;
+  return result;
+}
 import { elementwiseBinaryOp } from '../internal/compute';
+import { wasmBitwiseAnd } from '../wasm/bitwise_and';
+import { wasmBitwiseOr } from '../wasm/bitwise_or';
+import { wasmBitwiseXor } from '../wasm/bitwise_xor';
+import { wasmBitwiseNot } from '../wasm/bitwise_not';
+import { wasmLeftShift, wasmLeftShiftScalar } from '../wasm/left_shift';
+import { wasmRightShift, wasmRightShiftScalar } from '../wasm/right_shift';
+import { wasmBitwiseCount } from '../wasm/bitwise_count';
 
 /**
  * Helper: Validate that dtype is an integer type for bitwise operations
@@ -54,6 +70,8 @@ export function bitwise_and(a: ArrayStorage, b: ArrayStorage | number): ArraySto
 
   // Fast path: both contiguous, same shape
   if (canUseFastPath(a, b)) {
+    const wasmResult = wasmBitwiseAnd(a, b);
+    if (wasmResult) return wasmResult;
     return bitwiseAndArraysFast(a, b);
   }
 
@@ -67,7 +85,7 @@ export function bitwise_and(a: ArrayStorage, b: ArrayStorage | number): ArraySto
  */
 function bitwiseAndArraysFast(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const dtype = promoteDTypes(a.dtype, b.dtype);
-  const result = ArrayStorage.zeros(Array.from(a.shape), dtype);
+  const result = ArrayStorage.empty(Array.from(a.shape), dtype);
   const size = a.size;
   const aData = a.data;
   const bData = b.data;
@@ -119,7 +137,7 @@ function bitwiseAndScalar(storage: ArrayStorage, scalar: number): ArrayStorage {
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  const result = ArrayStorage.zeros(shape, dtype);
+  const result = ArrayStorage.empty(shape, dtype);
   const resultData = result.data;
 
   if (isBigIntDType(dtype)) {
@@ -180,6 +198,8 @@ export function bitwise_or(a: ArrayStorage, b: ArrayStorage | number): ArrayStor
 
   // Fast path: both contiguous, same shape
   if (canUseFastPath(a, b)) {
+    const wasmResult = wasmBitwiseOr(a, b);
+    if (wasmResult) return wasmResult;
     return bitwiseOrArraysFast(a, b);
   }
 
@@ -193,7 +213,7 @@ export function bitwise_or(a: ArrayStorage, b: ArrayStorage | number): ArrayStor
  */
 function bitwiseOrArraysFast(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const dtype = promoteDTypes(a.dtype, b.dtype);
-  const result = ArrayStorage.zeros(Array.from(a.shape), dtype);
+  const result = ArrayStorage.empty(Array.from(a.shape), dtype);
   const size = a.size;
   const aData = a.data;
   const bData = b.data;
@@ -245,7 +265,7 @@ function bitwiseOrScalar(storage: ArrayStorage, scalar: number): ArrayStorage {
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  const result = ArrayStorage.zeros(shape, dtype);
+  const result = ArrayStorage.empty(shape, dtype);
   const resultData = result.data;
 
   if (isBigIntDType(dtype)) {
@@ -306,6 +326,8 @@ export function bitwise_xor(a: ArrayStorage, b: ArrayStorage | number): ArraySto
 
   // Fast path: both contiguous, same shape
   if (canUseFastPath(a, b)) {
+    const wasmResult = wasmBitwiseXor(a, b);
+    if (wasmResult) return wasmResult;
     return bitwiseXorArraysFast(a, b);
   }
 
@@ -319,7 +341,7 @@ export function bitwise_xor(a: ArrayStorage, b: ArrayStorage | number): ArraySto
  */
 function bitwiseXorArraysFast(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const dtype = promoteDTypes(a.dtype, b.dtype);
-  const result = ArrayStorage.zeros(Array.from(a.shape), dtype);
+  const result = ArrayStorage.empty(Array.from(a.shape), dtype);
   const size = a.size;
   const aData = a.data;
   const bData = b.data;
@@ -371,7 +393,7 @@ function bitwiseXorScalar(storage: ArrayStorage, scalar: number): ArrayStorage {
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  const result = ArrayStorage.zeros(shape, dtype);
+  const result = ArrayStorage.empty(shape, dtype);
   const resultData = result.data;
 
   if (isBigIntDType(dtype)) {
@@ -423,6 +445,10 @@ function bitwiseXorScalar(storage: ArrayStorage, scalar: number): ArrayStorage {
 export function bitwise_not(a: ArrayStorage): ArrayStorage {
   validateIntegerDType(a.dtype, 'bitwise_not');
 
+  // WASM acceleration
+  const wasmResult = wasmBitwiseNot(a);
+  if (wasmResult) return wasmResult;
+
   const dtype = a.dtype;
   const shape = Array.from(a.shape);
   const data = a.data;
@@ -430,8 +456,22 @@ export function bitwise_not(a: ArrayStorage): ArrayStorage {
   const size = a.size;
   const contiguous = a.isCContiguous;
 
-  const result = ArrayStorage.zeros(shape, dtype);
+  const result = ArrayStorage.empty(shape, dtype);
   const resultData = result.data;
+
+  // Bool: logical negation (NumPy treats bitwise_not on bool as logical NOT)
+  if (dtype === 'bool') {
+    if (contiguous) {
+      for (let i = 0; i < size; i++) {
+        resultData[i] = (data[off + i] as number) ? 0 : 1;
+      }
+    } else {
+      for (let i = 0; i < size; i++) {
+        resultData[i] = Number(a.iget(i)) ? 0 : 1;
+      }
+    }
+    return result;
+  }
 
   if (isBigIntDType(dtype)) {
     const resultTyped = resultData as BigInt64Array | BigUint64Array;
@@ -490,6 +530,14 @@ export function invert(a: ArrayStorage): ArrayStorage {
  * @returns Result storage with left-shifted values
  */
 export function left_shift(a: ArrayStorage, b: ArrayStorage | number): ArrayStorage {
+  // NumPy: left_shift(bool) → int8
+  if (a.dtype === 'bool') {
+    return left_shift(
+      boolToInt8(a),
+      typeof b === 'number' ? b : b.dtype === 'bool' ? boolToInt8(b) : b
+    );
+  }
+  if (typeof b !== 'number' && b.dtype === 'bool') return left_shift(a, boolToInt8(b));
   validateIntegerDType(a.dtype, 'left_shift');
 
   if (typeof b === 'number') {
@@ -501,11 +549,15 @@ export function left_shift(a: ArrayStorage, b: ArrayStorage | number): ArrayStor
   // Fast path: single-element array or broadcastable scalar shape treated as scalar
   if (b.size === 1 || (b.ndim === 1 && b.shape[0] === 1)) {
     const shiftVal = Number(b.iget(0));
+    const wasmResult = wasmLeftShiftScalar(a, shiftVal);
+    if (wasmResult) return wasmResult;
     return leftShiftScalar(a, shiftVal);
   }
 
   // Fast path: both contiguous, same shape
   if (canUseFastPath(a, b)) {
+    const wasmResult = wasmLeftShift(a, b);
+    if (wasmResult) return wasmResult;
     return leftShiftArraysFast(a, b);
   }
 
@@ -519,7 +571,7 @@ export function left_shift(a: ArrayStorage, b: ArrayStorage | number): ArrayStor
  */
 function leftShiftArraysFast(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const dtype = promoteDTypes(a.dtype, b.dtype);
-  const result = ArrayStorage.zeros(Array.from(a.shape), dtype);
+  const result = ArrayStorage.empty(Array.from(a.shape), dtype);
   const size = a.size;
   const aData = a.data;
   const bData = b.data;
@@ -561,7 +613,7 @@ function leftShiftScalar(storage: ArrayStorage, shift: number): ArrayStorage {
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  const result = ArrayStorage.zeros(shape, dtype);
+  const result = ArrayStorage.empty(shape, dtype);
   const resultData = result.data;
 
   if (isBigIntDType(dtype)) {
@@ -612,6 +664,14 @@ function leftShiftScalar(storage: ArrayStorage, shift: number): ArrayStorage {
  * @returns Result storage with right-shifted values
  */
 export function right_shift(a: ArrayStorage, b: ArrayStorage | number): ArrayStorage {
+  // NumPy: right_shift(bool) → int8
+  if (a.dtype === 'bool') {
+    return right_shift(
+      boolToInt8(a),
+      typeof b === 'number' ? b : b.dtype === 'bool' ? boolToInt8(b) : b
+    );
+  }
+  if (typeof b !== 'number' && b.dtype === 'bool') return right_shift(a, boolToInt8(b));
   validateIntegerDType(a.dtype, 'right_shift');
 
   if (typeof b === 'number') {
@@ -623,11 +683,15 @@ export function right_shift(a: ArrayStorage, b: ArrayStorage | number): ArraySto
   // Fast path: single-element array or broadcastable scalar shape treated as scalar
   if (b.size === 1 || (b.ndim === 1 && b.shape[0] === 1)) {
     const shiftVal = Number(b.iget(0));
+    const wasmResult = wasmRightShiftScalar(a, shiftVal);
+    if (wasmResult) return wasmResult;
     return rightShiftScalar(a, shiftVal);
   }
 
   // Fast path: both contiguous, same shape
   if (canUseFastPath(a, b)) {
+    const wasmResult = wasmRightShift(a, b);
+    if (wasmResult) return wasmResult;
     return rightShiftArraysFast(a, b);
   }
 
@@ -641,7 +705,7 @@ export function right_shift(a: ArrayStorage, b: ArrayStorage | number): ArraySto
  */
 function rightShiftArraysFast(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const dtype = promoteDTypes(a.dtype, b.dtype);
-  const result = ArrayStorage.zeros(Array.from(a.shape), dtype);
+  const result = ArrayStorage.empty(Array.from(a.shape), dtype);
   const size = a.size;
   const aData = a.data;
   const bData = b.data;
@@ -683,7 +747,7 @@ function rightShiftScalar(storage: ArrayStorage, shift: number): ArrayStorage {
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  const result = ArrayStorage.zeros(shape, dtype);
+  const result = ArrayStorage.empty(shape, dtype);
   const resultData = result.data;
 
   if (isBigIntDType(dtype)) {
@@ -743,6 +807,12 @@ export function packbits(
   axis: number = -1,
   bitorder: 'big' | 'little' = 'big'
 ): ArrayStorage {
+  // NumPy accepts integer + bool types, rejects float/complex
+  if (a.dtype.startsWith('float') || a.dtype.startsWith('complex')) {
+    throw new TypeError(
+      `Expected an input array of integer or boolean data type, got '${a.dtype}'`
+    );
+  }
   const shape = Array.from(a.shape);
   const ndim = shape.length;
 
@@ -761,7 +831,7 @@ export function packbits(
   const outShape = [...shape];
   outShape[axis] = packedAxisSize;
 
-  const result = ArrayStorage.zeros(outShape, 'uint8');
+  const result = ArrayStorage.empty(outShape, 'uint8');
   const resultData = result.data as Uint8Array;
 
   const aOff = a.offset;
@@ -1040,6 +1110,10 @@ export function bitwise_count(x: ArrayStorage): ArrayStorage {
   const dtype = x.dtype;
   validateIntegerDType(dtype, 'bitwise_count');
 
+  // WASM acceleration
+  const wasmResult = wasmBitwiseCount(x);
+  if (wasmResult) return wasmResult;
+
   const shape = Array.from(x.shape);
   const data = x.data;
   const off = x.offset;
@@ -1047,40 +1121,66 @@ export function bitwise_count(x: ArrayStorage): ArrayStorage {
   const contiguous = x.isCContiguous;
 
   // Output is always uint8 (max popcount is 64 for uint64)
-  const result = ArrayStorage.zeros(shape, 'uint8');
+  const result = ArrayStorage.empty(shape, 'uint8');
   const resultData = result.data as Uint8Array;
+
+  // NumPy's bitwise_count counts bits of abs(value) for signed types,
+  // and bits of the raw value for unsigned types.
+  const isSigned = dtype === 'int8' || dtype === 'int16' || dtype === 'int32' || dtype === 'int64';
 
   if (isBigIntDType(dtype)) {
     if (contiguous) {
       const typedData = data as BigInt64Array | BigUint64Array;
       if (off === 0) {
         for (let i = 0; i < size; i++) {
-          resultData[i] = popcount64(typedData[i]!);
+          const v = typedData[i]!;
+          resultData[i] = popcount64(isSigned && v < 0n ? -v : v);
         }
       } else {
         for (let i = 0; i < size; i++) {
-          resultData[i] = popcount64(typedData[off + i]!);
+          const v = typedData[off + i]!;
+          resultData[i] = popcount64(isSigned && v < 0n ? -v : v);
         }
       }
     } else {
       for (let i = 0; i < size; i++) {
-        resultData[i] = popcount64(x.iget(i) as bigint);
+        const v = x.iget(i) as bigint;
+        resultData[i] = popcount64(isSigned && v < 0n ? -v : v);
       }
     }
-  } else {
+  } else if (isSigned) {
     if (contiguous) {
       if (off === 0) {
         for (let i = 0; i < size; i++) {
-          resultData[i] = popcount32(data[i] as number);
+          resultData[i] = popcount32(Math.abs(data[i] as number));
         }
       } else {
         for (let i = 0; i < size; i++) {
-          resultData[i] = popcount32(data[off + i] as number);
+          resultData[i] = popcount32(Math.abs(data[off + i] as number));
         }
       }
     } else {
       for (let i = 0; i < size; i++) {
-        resultData[i] = popcount32(Number(x.iget(i)));
+        resultData[i] = popcount32(Math.abs(Number(x.iget(i))));
+      }
+    }
+  } else {
+    // Unsigned types: count bits of raw value, mask to correct width
+    const bitMask = dtype === 'uint8' ? 0xff : dtype === 'uint16' ? 0xffff : 0xffffffff;
+
+    if (contiguous) {
+      if (off === 0) {
+        for (let i = 0; i < size; i++) {
+          resultData[i] = popcount32((data[i] as number) & bitMask);
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          resultData[i] = popcount32((data[off + i] as number) & bitMask);
+        }
+      }
+    } else {
+      for (let i = 0; i < size; i++) {
+        resultData[i] = popcount32(Number(x.iget(i)) & bitMask);
       }
     }
   }

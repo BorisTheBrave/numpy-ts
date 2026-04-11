@@ -8,6 +8,7 @@ import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import * as np from '../../src/full/index';
 import { wasmConfig } from '../../src';
 import { checkNumPyAvailable, runNumPy, arraysClose } from './numpy-oracle';
+import { supportsRelaxedSimd } from '../../src/common/wasm/detect';
 
 /** NumPy dtype string for a given numpy-ts dtype */
 const NP_DTYPE: Record<string, string> = {
@@ -24,21 +25,26 @@ const NP_DTYPE: Record<string, string> = {
 };
 
 const WASM_MODES = [
-  { name: 'default thresholds', multiplier: 1 },
-  { name: 'forced WASM (threshold=0)', multiplier: 0 },
+  { name: 'default thresholds', multiplier: 1, relaxed: 'auto' as const },
+  { name: 'forced WASM (baseline)', multiplier: 0, relaxed: false as const },
+  { name: 'forced WASM (relaxed)', multiplier: 0, relaxed: true as const },
 ] as const;
 
 for (const mode of WASM_MODES) {
-  describe(`NumPy Validation: matmul across all dtypes [${mode.name}]`, () => {
+  const descFn = mode.relaxed === true && !supportsRelaxedSimd() ? describe.skip : describe;
+
+  descFn(`NumPy Validation: matmul across all dtypes [${mode.name}]`, () => {
     beforeAll(() => {
       wasmConfig.thresholdMultiplier = mode.multiplier;
+      wasmConfig.useRelaxedSimd = mode.relaxed;
       if (!checkNumPyAvailable()) {
         throw new Error('Python NumPy not available');
       }
     });
 
     afterEach(() => {
-      wasmConfig.thresholdMultiplier = 1;
+      wasmConfig.thresholdMultiplier = mode.multiplier;
+      wasmConfig.useRelaxedSimd = mode.relaxed;
     });
 
     // ============================================================

@@ -2,6 +2,37 @@
  * Benchmark results analysis
  */
 
+const DTYPE_RE =
+  /\s+(float64|float32|float16|complex128|complex64|int64|int32|int16|int8|uint64|uint32|uint16|uint8|bool)$/;
+const DTYPE_ORDER = [
+  'float64',
+  'float32',
+  'float16',
+  'int64',
+  'uint64',
+  'int32',
+  'uint32',
+  'int16',
+  'uint16',
+  'int8',
+  'uint8',
+  'complex128',
+  'complex64',
+  'bool',
+];
+
+function compareBenchmarkNames(a: string, b: string): number {
+  const aMatch = a.match(DTYPE_RE);
+  const bMatch = b.match(DTYPE_RE);
+  const aBase = aMatch ? a.slice(0, -aMatch[0].length) : a;
+  const bBase = bMatch ? b.slice(0, -bMatch[0].length) : b;
+  const baseCmp = aBase.localeCompare(bBase);
+  if (baseCmp !== 0) return baseCmp;
+  const aDtype = aMatch ? aMatch[1]! : 'float64'; // no suffix = implicit float64
+  const bDtype = bMatch ? bMatch[1]! : 'float64';
+  return DTYPE_ORDER.indexOf(aDtype) - DTYPE_ORDER.indexOf(bDtype);
+}
+
 import type {
   BenchmarkTiming,
   BenchmarkComparison,
@@ -27,7 +58,8 @@ export function compareResults(
       category: spec.category,
       numpy,
       numpyjs,
-      ratio: numpyjs.mean_ms / numpy.mean_ms
+      ratio: numpyjs.mean_ms / numpy.mean_ms,
+      wasmUsed: numpyjs.wasmUsed,
     });
   }
 
@@ -37,23 +69,27 @@ export function compareResults(
 export function calculateSummary(comparisons: BenchmarkComparison[]): BenchmarkSummary {
   const ratios = comparisons.map((c) => c.ratio);
 
-  const sum = ratios.reduce((a, b) => a + b, 0);
-  const avg_slowdown = sum / ratios.length;
+  // Clamp ratios to a small epsilon to avoid log(0)=-Infinity poisoning the geo mean
+  const geo_mean = Math.exp(
+    ratios.reduce((s, r) => s + Math.log(Math.max(r, 1e-6)), 0) / ratios.length
+  );
 
   const sorted = [...ratios].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   const median_slowdown =
     sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
 
-  const best_case = Math.min(...ratios);
+  // Filter out zero ratios (below timing resolution) for best_case
+  const positiveRatios = ratios.filter((r) => r > 0);
+  const best_case = positiveRatios.length > 0 ? Math.min(...positiveRatios) : 0;
   const worst_case = Math.max(...ratios);
 
   return {
-    avg_slowdown,
+    geo_mean,
     median_slowdown,
     best_case,
     worst_case,
-    total_benchmarks: comparisons.length
+    total_benchmarks: comparisons.length,
   };
 }
 
@@ -68,22 +104,28 @@ export function groupByCategory(
     groups.set(comparison.category, existing);
   }
 
+  for (const items of groups.values()) {
+    items.sort((a, b) => compareBenchmarkNames(a.name, b.name));
+  }
+
   return groups;
 }
 
 export function getCategorySummaries(
   comparisons: BenchmarkComparison[]
-): Map<string, { avg_slowdown: number; count: number }> {
+): Map<string, { geo_mean: number; count: number }> {
   const groups = groupByCategory(comparisons);
-  const summaries = new Map<string, { avg_slowdown: number; count: number }>();
+  const summaries = new Map<string, { geo_mean: number; count: number }>();
 
   for (const [category, items] of groups) {
     const ratios = items.map((item) => item.ratio);
-    const avg_slowdown = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+    const geo_mean = Math.exp(
+      ratios.reduce((s, r) => s + Math.log(Math.max(r, 1e-6)), 0) / ratios.length
+    );
 
     summaries.set(category, {
-      avg_slowdown,
-      count: items.length
+      geo_mean,
+      count: items.length,
     });
   }
 
@@ -92,9 +134,9 @@ export function getCategorySummaries(
 
 export function getDtypeSummaries(
   comparisons: BenchmarkComparison[]
-): Map<string, { avg_slowdown: number; median_slowdown: number; count: number }> {
+): Map<string, { geo_mean: number; median_slowdown: number; count: number }> {
   const dtypeRe =
-    /\s+(float64|float32|complex128|complex64|int64|int32|int16|int8|uint64|uint32|uint16|uint8|bool)$/;
+    /\s+(float64|float32|float16|complex128|complex64|int64|int32|int16|int8|uint64|uint32|uint16|uint8|bool)$/;
   const groups = new Map<string, number[]>();
 
   for (const c of comparisons) {
@@ -105,22 +147,35 @@ export function getDtypeSummaries(
     groups.set(dtype, existing);
   }
 
-  const summaries = new Map<string, { avg_slowdown: number; median_slowdown: number; count: number }>();
+  const summaries = new Map<string, { geo_mean: number; median_slowdown: number; count: number }>();
   // Order dtypes consistently
   const dtypeOrder = [
-    'float64', 'float32', 'complex128', 'complex64',
-    'int64', 'int32', 'int16', 'int8',
-    'uint64', 'uint32', 'uint16', 'uint8', 'bool',
+    'float64',
+    'float32',
+    'float16',
+    'complex128',
+    'complex64',
+    'int64',
+    'int32',
+    'int16',
+    'int8',
+    'uint64',
+    'uint32',
+    'uint16',
+    'uint8',
+    'bool',
   ];
 
   for (const dtype of dtypeOrder) {
     const ratios = groups.get(dtype);
     if (!ratios) continue;
-    const avg = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+    const geo = Math.exp(
+      ratios.reduce((s, r) => s + Math.log(Math.max(r, 1e-6)), 0) / ratios.length
+    );
     const sorted = [...ratios].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
     const median = sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
-    summaries.set(dtype, { avg_slowdown: avg, median_slowdown: median, count: ratios.length });
+    summaries.set(dtype, { geo_mean: geo, median_slowdown: median, count: ratios.length });
   }
 
   return summaries;
@@ -129,7 +184,7 @@ export function getDtypeSummaries(
 export function getMultiRuntimeDtypeSummaries(
   comparisons: RuntimeComparison[],
   runtimeName: string
-): Map<string, { avg_slowdown: number; median_slowdown: number; count: number }> {
+): Map<string, { geo_mean: number; median_slowdown: number; count: number }> {
   // Convert RuntimeComparison to BenchmarkComparison for the given runtime
   const benchComparisons: BenchmarkComparison[] = [];
   for (const c of comparisons) {
@@ -200,7 +255,7 @@ export function printResults(comparisons: BenchmarkComparison[], summary: Benchm
   console.log('SUMMARY');
   console.log('='.repeat(80));
   console.log(`Total benchmarks: ${summary.total_benchmarks}`);
-  console.log(`Average slowdown: ${formatRatio(summary.avg_slowdown)}`);
+  console.log(`Geo mean:         ${formatRatio(summary.geo_mean)}`);
   console.log(`Median slowdown:  ${formatRatio(summary.median_slowdown)}`);
   console.log(`Best case:        ${formatRatio(summary.best_case)}`);
   console.log(`Worst case:       ${formatRatio(summary.worst_case)}`);
@@ -209,7 +264,7 @@ export function printResults(comparisons: BenchmarkComparison[], summary: Benchm
   const categorySummaries = getCategorySummaries(comparisons);
   console.log('\nBy Category:');
   for (const [category, data] of categorySummaries) {
-    console.log(`  ${category.padEnd(15)} ${formatRatio(data.avg_slowdown).padStart(8)}`);
+    console.log(`  ${category.padEnd(15)} ${formatRatio(data.geo_mean).padStart(8)}`);
   }
 
   // Print dtype summaries
@@ -218,7 +273,7 @@ export function printResults(comparisons: BenchmarkComparison[], summary: Benchm
     console.log('\nBy DType:');
     for (const [dtype, data] of dtypeSums) {
       console.log(
-        `  ${dtype.padEnd(12)} avg ${formatRatio(data.avg_slowdown).padStart(8)}  median ${formatRatio(data.median_slowdown).padStart(8)}  (${data.count} benchmarks)`
+        `  ${dtype.padEnd(12)} geo ${formatRatio(data.geo_mean).padStart(8)}  median ${formatRatio(data.median_slowdown).padStart(8)}  (${data.count} benchmarks)`
       );
     }
   }
@@ -253,6 +308,7 @@ export function compareMultiRuntime(
       category: spec.category,
       numpy,
       runtimes,
+      wasmUsed: Object.values(runtimes).some((r) => r.timing.wasmUsed),
     });
   }
 
@@ -279,15 +335,16 @@ export function calculateMultiRuntimeSummaries(
 
     if (ratios.length === 0) continue;
 
-    const sum = ratios.reduce((a, b) => a + b, 0);
-    const avg_slowdown = sum / ratios.length;
+    const geo_mean = Math.exp(
+      ratios.reduce((s, r) => s + Math.log(Math.max(r, 1e-6)), 0) / ratios.length
+    );
     const sorted = [...ratios].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
     const median_slowdown =
       sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
 
     summaries[runtimeName] = {
-      avg_slowdown,
+      geo_mean,
       median_slowdown,
       best_case: Math.min(...ratios),
       worst_case: Math.max(...ratios),
@@ -307,6 +364,9 @@ export function groupMultiRuntimeByCategory(
     existing.push(comparison);
     groups.set(comparison.category, existing);
   }
+  for (const items of groups.values()) {
+    items.sort((a, b) => compareBenchmarkNames(a.name, b.name));
+  }
   return groups;
 }
 
@@ -325,7 +385,9 @@ export function printMultiRuntimeResults(
     console.log(`\n[${category.toUpperCase()}]`);
 
     for (const item of items) {
-      const parts = [`  ${item.name.padEnd(35)} NumPy: ${formatDuration(item.numpy.mean_ms).padStart(10)}`];
+      const parts = [
+        `  ${item.name.padEnd(35)} NumPy: ${formatDuration(item.numpy.mean_ms).padStart(10)}`,
+      ];
 
       for (const rt of runtimeNames) {
         const entry = item.runtimes[rt];
@@ -349,7 +411,7 @@ export function printMultiRuntimeResults(
 
   for (const [runtimeName, summary] of Object.entries(summaries)) {
     console.log(`\n  ${runtimeName}:`);
-    console.log(`    Average slowdown: ${formatRatio(summary.avg_slowdown)}`);
+    console.log(`    Geo mean:         ${formatRatio(summary.geo_mean)}`);
     console.log(`    Median slowdown:  ${formatRatio(summary.median_slowdown)}`);
     console.log(`    Best case:        ${formatRatio(summary.best_case)}`);
     console.log(`    Worst case:       ${formatRatio(summary.worst_case)}`);

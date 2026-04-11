@@ -13,9 +13,9 @@ import {
   tile_2d_i16,
   tile_2d_i8,
 } from './bins/tile.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+import { wasmMalloc, resetScratchAllocator, resolveInputPtr } from './runtime';
 import { ArrayStorage } from '../storage';
-import type { DType, TypedArray } from '../dtype';
+import { effectiveDType, type DType, TypedArray } from '../dtype';
 import { wasmConfig } from './config';
 
 const BASE_THRESHOLD = 64;
@@ -33,9 +33,14 @@ const kernels: Partial<Record<DType, Tile2DFn>> = {
   float64: tile_2d_f64,
   float32: tile_2d_f32,
   int64: tile_2d_i64,
+  uint64: tile_2d_i64,
   int32: tile_2d_i32,
+  uint32: tile_2d_i32,
   int16: tile_2d_i16,
+  uint16: tile_2d_i16,
   int8: tile_2d_i8,
+  uint8: tile_2d_i8,
+  float16: tile_2d_f32,
 };
 
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
@@ -50,6 +55,7 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   uint16: Uint16Array,
   int8: Int8Array,
   uint8: Uint8Array,
+  float16: Float32Array,
 };
 
 /**
@@ -64,7 +70,7 @@ export function wasmTile2D(a: ArrayStorage, repRows: number, repCols: number): A
   const size = a.size;
   if (size < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const dtype = a.dtype;
+  const dtype = effectiveDType(a.dtype);
   const kernel = kernels[dtype];
   const Ctor = ctorMap[dtype];
   if (!kernel || !Ctor) return null;
@@ -74,25 +80,40 @@ export function wasmTile2D(a: ArrayStorage, repRows: number, repCols: number): A
   const outSize = rows * repRows * cols * repCols;
 
   const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = size * bpe;
   const outBytes = outSize * bpe;
+  const isF16 = dtype === 'float16';
 
-  ensureMemory(aBytes + outBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const aOff = a.offset;
-  const aData = a.data.subarray(aOff, aOff + size) as TypedArray;
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
 
-  const aPtr = copyIn(aData);
-  const outPtr = alloc(outBytes);
+  // Float16: tile as raw i16 bytes (same 2-byte layout, no conversion needed)
+  if (isF16) {
+    const aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, size, 2);
+    tile_2d_i16(aPtr, outRegion.ptr, rows, cols, repRows, repCols);
+    return ArrayStorage.fromWasmRegion(
+      [rows * repRows, cols * repCols],
+      dtype,
+      outRegion,
+      outSize,
+      Float16Array as unknown as new (
+        buffer: ArrayBuffer,
+        byteOffset: number,
+        length: number
+      ) => TypedArray
+    );
+  }
 
-  kernel(aPtr, outPtr, rows, cols, repRows, repCols);
+  const aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, size, bpe);
+  kernel(aPtr, outRegion.ptr, rows, cols, repRows, repCols);
 
-  const outData = copyOut(
-    outPtr,
+  return ArrayStorage.fromWasmRegion(
+    [rows * repRows, cols * repCols],
+    dtype,
+    outRegion,
     outSize,
-    Ctor as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
   );
-
-  return ArrayStorage.fromData(outData, [rows * repRows, cols * repCols], dtype);
 }

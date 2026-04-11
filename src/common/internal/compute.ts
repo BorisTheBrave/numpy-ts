@@ -8,7 +8,7 @@
  */
 
 import { ArrayStorage } from '../storage';
-import { promoteDTypes, isBigIntDType } from '../dtype';
+import { promoteDTypes, isBigIntDType, mathResultDtype } from '../dtype';
 import { Complex } from '../complex';
 
 /**
@@ -127,13 +127,13 @@ export function elementwiseBinaryOp(
     !isBigIntDType(resultDtype)
   ) {
     const size = a.size;
-    const result = ArrayStorage.zeros(Array.from(aShape), resultDtype);
+    const result = ArrayStorage.empty(Array.from(aShape), resultDtype);
     const resultData = result.data;
-    const aData = a.data;
-    const bData = b.data;
     const aOff = a.offset;
     const bOff = b.offset;
 
+    const aData = a.data;
+    const bData = b.data;
     if (aOff === 0 && bOff === 0) {
       for (let i = 0; i < size; i++) {
         resultData[i] = op(aData[i] as number, bData[i] as number);
@@ -155,7 +155,7 @@ export function elementwiseBinaryOp(
   const bBroadcast = broadcastTo(b, outputShape);
 
   // Create result storage
-  const result = ArrayStorage.zeros(outputShape, resultDtype);
+  const result = ArrayStorage.empty(outputShape, resultDtype);
   const resultData = result.data;
   const size = result.size;
 
@@ -222,11 +222,10 @@ export function elementwiseComparisonOp(
   const aBroadcast = broadcastTo(a, outputShape);
   const bBroadcast = broadcastTo(b, outputShape);
 
-  // Get output shape
-  const size = outputShape.reduce((a, b) => a * b, 1);
-
   // Create result array with bool dtype
-  const resultData = new Uint8Array(size);
+  const result = ArrayStorage.empty(outputShape, 'bool');
+  const resultData = result.data as Uint8Array;
+  const size = result.size;
 
   // Check if we need to convert BigInt to Number for comparison
   const needsConversion = isBigIntDType(a.dtype) || isBigIntDType(b.dtype);
@@ -243,7 +242,7 @@ export function elementwiseComparisonOp(
     resultData[i] = op(aVal, bVal) ? 1 : 0;
   }
 
-  return ArrayStorage.fromData(resultData, outputShape, 'bool');
+  return result;
 }
 
 /**
@@ -264,12 +263,11 @@ export function elementwiseUnaryOp(
   const size = a.size;
 
   // Determine output dtype
-  // Math operations like sqrt may need float output even for integer input
-  const isIntegerType = dtype !== 'float32' && dtype !== 'float64';
-  const resultDtype = preserveDtype ? dtype : isIntegerType ? 'float64' : dtype;
+  // Math operations like sqrt use NumPy's type promotion (int8→float16, int16→float32, etc.)
+  const resultDtype = preserveDtype ? dtype : mathResultDtype(dtype);
 
   // Create result storage
-  const result = ArrayStorage.zeros(shape, resultDtype);
+  const result = ArrayStorage.empty(shape, resultDtype);
   const resultData = result.data;
   const inputData = a.data;
   const off = a.offset;

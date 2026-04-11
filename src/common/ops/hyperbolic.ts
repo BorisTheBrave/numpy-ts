@@ -11,6 +11,9 @@
 import { ArrayStorage } from '../storage';
 import { elementwiseUnaryOp } from '../internal/compute';
 import { isComplexDType, type DType } from '../dtype';
+import { wasmSinh } from '../wasm/sinh';
+import { wasmCosh } from '../wasm/cosh';
+import { wasmTanh } from '../wasm/tanh';
 
 /**
  * Hyperbolic sine of each element (element-wise)
@@ -28,7 +31,7 @@ export function sinh(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const srcData = a.data as Float64Array | Float32Array;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     for (let i = 0; i < size; i++) {
@@ -42,6 +45,9 @@ export function sinh(a: ArrayStorage): ArrayStorage {
 
     return result;
   }
+
+  const wasmResult = wasmSinh(a);
+  if (wasmResult) return wasmResult;
 
   return elementwiseUnaryOp(a, Math.sinh, false);
 }
@@ -62,7 +68,7 @@ export function cosh(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const srcData = a.data as Float64Array | Float32Array;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     for (let i = 0; i < size; i++) {
@@ -76,6 +82,9 @@ export function cosh(a: ArrayStorage): ArrayStorage {
 
     return result;
   }
+
+  const wasmResult = wasmCosh(a);
+  if (wasmResult) return wasmResult;
 
   return elementwiseUnaryOp(a, Math.cosh, false);
 }
@@ -96,7 +105,7 @@ export function tanh(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const srcData = a.data as Float64Array | Float32Array;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     for (let i = 0; i < size; i++) {
@@ -111,6 +120,9 @@ export function tanh(a: ArrayStorage): ArrayStorage {
 
     return result;
   }
+
+  const wasmResult = wasmTanh(a);
+  if (wasmResult) return wasmResult;
 
   return elementwiseUnaryOp(a, Math.tanh, false);
 }
@@ -131,7 +143,7 @@ export function arcsinh(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const srcData = a.data as Float64Array | Float32Array;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     for (let i = 0; i < size; i++) {
@@ -184,7 +196,7 @@ export function arccosh(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const srcData = a.data as Float64Array | Float32Array;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     for (let i = 0; i < size; i++) {
@@ -246,7 +258,7 @@ export function arctanh(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const srcData = a.data as Float64Array | Float32Array;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     for (let i = 0; i < size; i++) {

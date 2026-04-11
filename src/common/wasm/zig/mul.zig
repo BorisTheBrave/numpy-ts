@@ -229,8 +229,7 @@ export fn mul_i8(a: [*]const i8, b: [*]const i8, out: [*]i8, N: u32) void {
     const n_simd = N & ~@as(u32, 15);
     var i: u32 = 0;
     while (i < n_simd) : (i += 16) {
-        const zero: simd.V16i8 = @splat(0);
-        simd.store16_i8(out, i, simd.muladd_i8x16(zero, simd.load16_i8(a, i), simd.load16_i8(b, i)));
+        simd.store16_i8(out, i, simd.mul_i8x16(simd.load16_i8(a, i), simd.load16_i8(b, i)));
     }
     while (i < N) : (i += 1) {
         out[i] = a[i] *% b[i];
@@ -245,8 +244,7 @@ export fn mul_scalar_i8(a: [*]const i8, out: [*]i8, N: u32, scalar: i8) void {
     const n_simd = N & ~@as(u32, 15);
     var i: u32 = 0;
     while (i < n_simd) : (i += 16) {
-        const zero: simd.V16i8 = @splat(0);
-        simd.store16_i8(out, i, simd.muladd_i8x16(zero, simd.load16_i8(a, i), s));
+        simd.store16_i8(out, i, simd.mul_i8x16(simd.load16_i8(a, i), s));
     }
     while (i < N) : (i += 1) {
         out[i] = a[i] *% scalar;
@@ -455,4 +453,38 @@ test "mul_i64 basic" {
     try testing.expectEqual(out[0], 6);
     try testing.expectEqual(out[1], -12);
     try testing.expectEqual(out[2], -20);
+}
+
+test "mul_scalar_c64 basic" {
+    const testing = @import("std").testing;
+    // c64 stored as pairs of f32: [re0, im0]
+    const a = [_]f32{ 3.0, 0.0 };
+    var out: [2]f32 = undefined;
+    mul_scalar_c64(&a, &out, 1, 2.0);
+    try testing.expectApproxEqAbs(out[0], 6.0, 1e-6);
+    try testing.expectApproxEqAbs(out[1], 0.0, 1e-6);
+}
+
+test "mul_scalar_i64 basic" {
+    const testing = @import("std").testing;
+    const a = [_]i64{3};
+    var out: [1]i64 = undefined;
+    mul_scalar_i64(&a, &out, 1, 2);
+    try testing.expectEqual(out[0], 6);
+}
+
+test "mul_scalar_i16 basic" {
+    const testing = @import("std").testing;
+    const a = [_]i16{3};
+    var out: [1]i16 = undefined;
+    mul_scalar_i16(&a, &out, 1, 2);
+    try testing.expectEqual(out[0], 6);
+}
+
+test "mul_scalar_i8 basic" {
+    const testing = @import("std").testing;
+    const a = [_]i8{3};
+    var out: [1]i8 = undefined;
+    mul_scalar_i8(&a, &out, 1, 2);
+    try testing.expectEqual(out[0], 6);
 }

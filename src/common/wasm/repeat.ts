@@ -13,9 +13,9 @@ import {
   repeat_i16,
   repeat_i8,
 } from './bins/repeat.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+import { wasmMalloc, resetScratchAllocator, resolveInputPtr } from './runtime';
 import { ArrayStorage } from '../storage';
-import type { DType, TypedArray } from '../dtype';
+import { effectiveDType, type DType, TypedArray } from '../dtype';
 import { wasmConfig } from './config';
 
 const BASE_THRESHOLD = 64;
@@ -26,9 +26,14 @@ const kernels: Partial<Record<DType, RepeatFn>> = {
   float64: repeat_f64,
   float32: repeat_f32,
   int64: repeat_i64,
+  uint64: repeat_i64,
   int32: repeat_i32,
+  uint32: repeat_i32,
   int16: repeat_i16,
+  uint16: repeat_i16,
   int8: repeat_i8,
+  uint8: repeat_i8,
+  float16: repeat_i16, // byte-copy: treat f16 as raw i16
 };
 
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
@@ -43,6 +48,9 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   uint16: Uint16Array,
   int8: Int8Array,
   uint8: Uint8Array,
+  float16: (typeof Float16Array !== 'undefined'
+    ? Float16Array
+    : Float32Array) as unknown as AnyTypedArrayCtor,
 };
 
 /**
@@ -56,32 +64,46 @@ export function wasmRepeat(a: ArrayStorage, reps: number): ArrayStorage | null {
   const size = a.size;
   if (size < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const dtype = a.dtype;
+  const dtype = effectiveDType(a.dtype);
   const kernel = kernels[dtype];
   const Ctor = ctorMap[dtype];
   if (!kernel || !Ctor) return null;
 
   const outSize = size * reps;
   const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = size * bpe;
   const outBytes = outSize * bpe;
+  const isF16 = dtype === 'float16';
 
-  ensureMemory(aBytes + outBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const aOff = a.offset;
-  const aData = a.data.subarray(aOff, aOff + size) as TypedArray;
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
 
-  const aPtr = copyIn(aData);
-  const outPtr = alloc(outBytes);
+  if (isF16) {
+    const aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, size, 2);
+    kernel(aPtr, outRegion.ptr, size, reps);
+    return ArrayStorage.fromWasmRegion(
+      [outSize],
+      dtype,
+      outRegion,
+      outSize,
+      Float16Array as unknown as new (
+        buffer: ArrayBuffer,
+        byteOffset: number,
+        length: number
+      ) => TypedArray
+    );
+  }
 
-  kernel(aPtr, outPtr, size, reps);
+  const aPtr = resolveInputPtr(a.data, a.isWasmBacked, a.wasmPtr, a.offset, size, bpe);
+  kernel(aPtr, outRegion.ptr, size, reps);
 
-  const outData = copyOut(
-    outPtr,
+  return ArrayStorage.fromWasmRegion(
+    [outSize],
+    dtype,
+    outRegion,
     outSize,
-    Ctor as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
   );
-
-  return ArrayStorage.fromData(outData, [outSize], dtype);
 }

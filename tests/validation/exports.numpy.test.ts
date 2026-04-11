@@ -283,7 +283,6 @@ describe('NumPy API Comparison', () => {
         'flatten',
         'delete_',
         'variance',
-        'round_',
         'var_',
         // Convenience indexing functions
         'iindex',
@@ -316,8 +315,28 @@ describe('NumPy API Comparison', () => {
         'genfromtxt',
         'fromregex',
         'serializeTxt',
+        // File IO functions (Node/Bun/Deno only)
+        'loadNpy',
+        'loadNpySync',
+        'saveNpy',
+        'saveNpySync',
+        'loadNpzFile',
+        'loadNpzFileSync',
+        'saveNpzFile',
+        'saveNpzFileSync',
+        'loadSync',
+        'saveSync',
+        'loadtxtSync',
+        'savetxtSync',
+        'genfromtxtFile',
+        'genfromtxtFileSync',
+        'fromregexFile',
+        'fromregexFileSync',
         // WASM runtime configuration
         'wasmConfig',
+        'configureWasm',
+        // Runtime feature detection
+        'hasFloat16',
         // Deprecated in NumPy 1.24+, removed in NumPy 2.0 (use isin instead)
         'in1d',
       ];
@@ -490,6 +509,8 @@ describe('NumPy API Comparison', () => {
         'iset',
         // Deprecated in NumPy 1.25+, removed in NumPy 2.0
         'ptp',
+        // WASM memory management — no NumPy equivalent
+        'dispose',
       ];
 
       const invalidAttrs: string[] = [];

@@ -11,6 +11,7 @@
 import { ArrayStorage } from '../common/storage';
 import { NDArrayCore, type DType } from '../common/ndarray-core';
 import { Complex, isComplexLike } from '../common/complex';
+import { wasmAllFinite } from '../common/wasm/all_finite';
 import {
   getTypedArrayConstructor,
   isBigIntDType,
@@ -64,10 +65,10 @@ export function ones(shape: number[], dtype: DType = DEFAULT_DTYPE): NDArrayCore
 }
 
 /**
- * Create an uninitialized array (zeros in JS)
+ * Create an uninitialized array
  */
 export function empty(shape: number[], dtype: DType = DEFAULT_DTYPE): NDArrayCore {
-  return zeros(shape, dtype);
+  return new NDArrayCore(ArrayStorage.empty(shape, dtype));
 }
 
 /**
@@ -85,18 +86,15 @@ export function full(
     } else if (typeof fill_value === 'boolean') {
       actualDtype = 'bool';
     } else if (Number.isInteger(fill_value)) {
-      actualDtype = 'int32';
+      // Integers outside int32 range default to float64 (matches NumPy)
+      actualDtype = fill_value >= -2147483648 && fill_value <= 2147483647 ? 'int32' : 'float64';
     } else {
       actualDtype = DEFAULT_DTYPE;
     }
   }
 
-  const Constructor = getTypedArrayConstructor(actualDtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create full array with dtype ${actualDtype}`);
-  }
-  const size = shape.reduce((a, b) => a * b, 1);
-  const data = new Constructor(size);
+  const storage = ArrayStorage.empty(shape, actualDtype);
+  const data = storage.data;
 
   if (isBigIntDType(actualDtype)) {
     const bigintValue =
@@ -104,27 +102,38 @@ export function full(
     (data as BigInt64Array | BigUint64Array).fill(bigintValue);
   } else if (actualDtype === 'bool') {
     (data as Uint8Array).fill(fill_value ? 1 : 0);
+  } else if (isComplexDType(actualDtype)) {
+    // Complex storage is interleaved [re, im, re, im, ...]; fill imaginary part with 0
+    const v = Number(fill_value);
+    for (let i = 0; i < data.length; i += 2) {
+      (data as Float64Array)[i] = v;
+      (data as Float64Array)[i + 1] = 0;
+    }
   } else {
     (data as Exclude<TypedArray, BigInt64Array | BigUint64Array>).fill(Number(fill_value));
   }
 
-  const storage = ArrayStorage.fromData(data, shape, actualDtype);
   return new NDArrayCore(storage);
 }
 
 // Helper functions for array()
+function isArrayLike(value: unknown): value is ArrayLike<unknown> {
+  return Array.isArray(value) || ArrayBuffer.isView(value);
+}
+
 function inferShape(data: unknown): number[] {
   const shape: number[] = [];
   let current = data;
-  while (Array.isArray(current)) {
+  while (isArrayLike(current)) {
     shape.push(current.length);
-    current = current[0];
+    current = (current as unknown[])[0];
   }
   return shape;
 }
 
 function containsBigInt(data: unknown): boolean {
   if (typeof data === 'bigint') return true;
+  if (data instanceof BigInt64Array || data instanceof BigUint64Array) return true;
   if (Array.isArray(data)) {
     return data.some((item) => containsBigInt(item));
   }
@@ -144,6 +153,11 @@ function flattenKeepBigInt(data: unknown): unknown[] {
   function flatten(arr: unknown): void {
     if (Array.isArray(arr)) {
       arr.forEach((item) => flatten(item));
+    } else if (ArrayBuffer.isView(arr) && 'length' in arr) {
+      const view = arr as unknown as ArrayLike<unknown>;
+      for (let i = 0; i < view.length; i++) {
+        result.push(view[i]);
+      }
     } else {
       result.push(arr);
     }
@@ -171,7 +185,30 @@ export function array(data: unknown, dtype?: DType): NDArrayCore {
 
   let actualDtype = dtype;
   if (!actualDtype) {
-    if (hasComplex) {
+    // TypedArray input: inherit dtype directly
+    if (data instanceof Float64Array) {
+      actualDtype = 'float64';
+    } else if (data instanceof Float32Array) {
+      actualDtype = 'float32';
+    } else if (data instanceof Int32Array) {
+      actualDtype = 'int32';
+    } else if (data instanceof Int16Array) {
+      actualDtype = 'int16';
+    } else if (data instanceof Int8Array) {
+      actualDtype = 'int8';
+    } else if (data instanceof Uint32Array) {
+      actualDtype = 'uint32';
+    } else if (data instanceof Uint16Array) {
+      actualDtype = 'uint16';
+    } else if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
+      actualDtype = 'uint8';
+    } else if (data instanceof BigInt64Array) {
+      actualDtype = 'int64';
+    } else if (data instanceof BigUint64Array) {
+      actualDtype = 'uint64';
+    } else if (typeof Float16Array !== 'undefined' && data instanceof Float16Array) {
+      actualDtype = 'float16';
+    } else if (hasComplex) {
       actualDtype = 'complex128';
     } else if (hasBigInt) {
       actualDtype = 'int64';
@@ -182,20 +219,15 @@ export function array(data: unknown, dtype?: DType): NDArrayCore {
 
   const isComplex = isComplexDType(actualDtype);
 
-  const Constructor = getTypedArrayConstructor(actualDtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create array with dtype ${actualDtype}`);
-  }
-
-  const physicalSize = isComplex ? size * 2 : size;
-  const typedData = new Constructor(physicalSize);
+  const storage = ArrayStorage.empty(shape, actualDtype);
+  const typedData = storage.data;
   const flatData = flattenKeepBigInt(data);
 
   if (isBigIntDType(actualDtype)) {
     const bigintData = typedData as BigInt64Array | BigUint64Array;
     for (let i = 0; i < size; i++) {
       const val = flatData[i];
-      bigintData[i] = typeof val === 'bigint' ? val : BigInt(Math.round(Number(val)));
+      bigintData[i] = typeof val === 'bigint' ? val : BigInt(Math.trunc(Number(val)));
     }
   } else if (actualDtype === 'bool') {
     const boolData = typedData as Uint8Array;
@@ -230,19 +262,13 @@ export function array(data: unknown, dtype?: DType): NDArrayCore {
     }
   }
 
-  const storage = ArrayStorage.fromData(typedData, shape, actualDtype);
   return new NDArrayCore(storage);
 }
 
 /**
  * Create array with evenly spaced values within a given interval
  */
-export function arange(
-  start: number,
-  stop?: number,
-  step: number = 1,
-  dtype: DType = DEFAULT_DTYPE
-): NDArrayCore {
+export function arange(start: number, stop?: number, step: number = 1, dtype?: DType): NDArrayCore {
   let actualStart = start;
   let actualStop = stop;
 
@@ -257,20 +283,42 @@ export function arange(
 
   const length = Math.max(0, Math.ceil((actualStop - actualStart) / step));
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create arange array with dtype ${dtype}`);
+  // Infer dtype from arguments: all integers that fit in int32 → int32, else float64
+  const INT32_MAX = 2147483647;
+  const INT32_MIN = -2147483648;
+  const allInt =
+    Number.isInteger(actualStart) && Number.isInteger(actualStop) && Number.isInteger(step);
+  const lastVal = length > 0 ? actualStart + (length - 1) * step : actualStart;
+  const fitsInt32 =
+    actualStart >= INT32_MIN &&
+    actualStart <= INT32_MAX &&
+    lastVal >= INT32_MIN &&
+    lastVal <= INT32_MAX;
+  const actualDtype = dtype ?? (allInt && fitsInt32 ? 'int32' : DEFAULT_DTYPE);
+
+  // bool arange only valid for length ≤ 2: [False] or [False, True]
+  if (actualDtype === 'bool' && length > 2) {
+    throw new TypeError(
+      'arange() is only supported for booleans when the result has at most length 2.'
+    );
   }
 
-  const data = new Constructor(length);
+  const storage = ArrayStorage.empty([length], actualDtype);
+  const data = storage.data;
 
-  if (isBigIntDType(dtype)) {
+  if (isBigIntDType(actualDtype)) {
     for (let i = 0; i < length; i++) {
-      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.round(actualStart + i * step));
+      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.trunc(actualStart + i * step));
     }
-  } else if (dtype === 'bool') {
+  } else if (actualDtype === 'bool') {
     for (let i = 0; i < length; i++) {
       (data as Uint8Array)[i] = actualStart + i * step !== 0 ? 1 : 0;
+    }
+  } else if (isComplexDType(actualDtype)) {
+    // Complex arrays store interleaved [re, im] pairs
+    for (let i = 0; i < length; i++) {
+      (data as Float64Array | Float32Array)[i * 2] = actualStart + i * step;
+      (data as Float64Array | Float32Array)[i * 2 + 1] = 0;
     }
   } else {
     for (let i = 0; i < length; i++) {
@@ -278,7 +326,6 @@ export function arange(
     }
   }
 
-  const storage = ArrayStorage.fromData(data, [length], dtype);
   return new NDArrayCore(storage);
 }
 
@@ -303,21 +350,23 @@ export function linspace(
     return array([start], dtype);
   }
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create linspace array with dtype ${dtype}`);
-  }
-
-  const data = new Constructor(num);
+  const storage = ArrayStorage.empty([num], dtype);
+  const data = storage.data;
   const step = (stop - start) / (num - 1);
 
   if (isBigIntDType(dtype)) {
     for (let i = 0; i < num; i++) {
-      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.round(start + i * step));
+      // NumPy computes in float64 then truncates to int (like astype cast)
+      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.trunc(start + i * step));
     }
   } else if (dtype === 'bool') {
     for (let i = 0; i < num; i++) {
       (data as Uint8Array)[i] = start + i * step !== 0 ? 1 : 0;
+    }
+  } else if (isComplexDType(dtype)) {
+    for (let i = 0; i < num; i++) {
+      (data as Float64Array | Float32Array)[i * 2] = start + i * step;
+      (data as Float64Array | Float32Array)[i * 2 + 1] = 0;
     }
   } else {
     for (let i = 0; i < num; i++) {
@@ -325,7 +374,6 @@ export function linspace(
     }
   }
 
-  const storage = ArrayStorage.fromData(data, [num], dtype);
   return new NDArrayCore(storage);
 }
 
@@ -351,23 +399,25 @@ export function logspace(
     return array([Math.pow(base, start)], dtype);
   }
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create logspace array with dtype ${dtype}`);
-  }
-
-  const data = new Constructor(num);
+  const storage = ArrayStorage.empty([num], dtype);
+  const data = storage.data;
   const step = (stop - start) / (num - 1);
 
   if (isBigIntDType(dtype)) {
     for (let i = 0; i < num; i++) {
       const exponent = start + i * step;
-      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.round(Math.pow(base, exponent)));
+      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.trunc(Math.pow(base, exponent)));
     }
   } else if (dtype === 'bool') {
     for (let i = 0; i < num; i++) {
       const exponent = start + i * step;
       (data as Uint8Array)[i] = Math.pow(base, exponent) !== 0 ? 1 : 0;
+    }
+  } else if (isComplexDType(dtype)) {
+    for (let i = 0; i < num; i++) {
+      const exponent = start + i * step;
+      (data as Float64Array | Float32Array)[i * 2] = Math.pow(base, exponent);
+      (data as Float64Array | Float32Array)[i * 2 + 1] = 0;
     }
   } else {
     for (let i = 0; i < num; i++) {
@@ -376,7 +426,6 @@ export function logspace(
     }
   }
 
-  const storage = ArrayStorage.fromData(data, [num], dtype);
   return new NDArrayCore(storage);
 }
 
@@ -412,12 +461,8 @@ export function geomspace(
     throw new Error('Geometric sequence cannot contain both positive and negative values');
   }
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create geomspace array with dtype ${dtype}`);
-  }
-
-  const data = new Constructor(num);
+  const storage = ArrayStorage.empty([num], dtype);
+  const data = storage.data;
   const logStart = Math.log(Math.abs(start));
   const logStop = Math.log(Math.abs(stop));
   const step = (logStop - logStart) / (num - 1);
@@ -425,12 +470,18 @@ export function geomspace(
   if (isBigIntDType(dtype)) {
     for (let i = 0; i < num; i++) {
       const value = signStart * Math.exp(logStart + i * step);
-      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.round(value));
+      (data as BigInt64Array | BigUint64Array)[i] = BigInt(Math.trunc(value));
     }
   } else if (dtype === 'bool') {
     for (let i = 0; i < num; i++) {
       const value = signStart * Math.exp(logStart + i * step);
       (data as Uint8Array)[i] = value !== 0 ? 1 : 0;
+    }
+  } else if (isComplexDType(dtype)) {
+    for (let i = 0; i < num; i++) {
+      const value = signStart * Math.exp(logStart + i * step);
+      (data as Float64Array | Float32Array)[i * 2] = value;
+      (data as Float64Array | Float32Array)[i * 2 + 1] = 0;
     }
   } else {
     for (let i = 0; i < num; i++) {
@@ -439,7 +490,6 @@ export function geomspace(
     }
   }
 
-  const storage = ArrayStorage.fromData(data, [num], dtype);
   return new NDArrayCore(storage);
 }
 
@@ -558,12 +608,39 @@ export function asfortranarray(a: NDArrayCore | unknown, dtype?: DType): NDArray
 
 export function asarray_chkfinite(a: NDArrayCore | unknown, dtype?: DType): NDArrayCore {
   const arr = asarray(a as NDArrayCore, dtype);
+
+  // WASM fast path: SIMD bit-check with early exit, no output allocation
+  const wasmResult = wasmAllFinite(arr.storage);
+  if (wasmResult === true) return arr;
+  if (wasmResult === false) throw new Error('array must not contain infs or NaNs');
+
+  // JS fallback for non-contiguous or unsupported dtypes
   const data = arr.data;
 
-  for (let i = 0; i < data.length; i++) {
-    const val = data[i] as number;
-    if (!Number.isFinite(val)) {
-      throw new Error('array must not contain infs or NaNs');
+  // Integer and BigInt types are always finite — skip the check.
+  if (data instanceof Float64Array) {
+    const u32 = new Uint32Array(data.buffer, data.byteOffset, data.length * 2);
+    const expMask = 0x7ff00000;
+    for (let i = 1; i < u32.length; i += 2) {
+      if ((u32[i]! & expMask) === expMask) {
+        throw new Error('array must not contain infs or NaNs');
+      }
+    }
+  } else if (data instanceof Float32Array) {
+    const u32 = new Uint32Array(data.buffer, data.byteOffset, data.length);
+    const expMask = 0x7f800000;
+    for (let i = 0; i < u32.length; i++) {
+      if ((u32[i]! & expMask) === expMask) {
+        throw new Error('array must not contain infs or NaNs');
+      }
+    }
+  } else if (arr.dtype === 'float16') {
+    const u16 = new Uint16Array(data.buffer, data.byteOffset, data.length);
+    const expMask = 0x7c00;
+    for (let i = 0; i < u16.length; i++) {
+      if ((u16[i]! & expMask) === expMask) {
+        throw new Error('array must not contain infs or NaNs');
+      }
     }
   }
 
@@ -589,11 +666,12 @@ export function require(
 
 // Helper: flatten an NDArrayCore to 1D
 function flattenCore(a: NDArrayCore): NDArrayCore {
-  const data = a.data;
-  const storage = ArrayStorage.fromData(
-    data.slice() as typeof data,
-    [data.length],
-    a.dtype as DType
+  const srcData = a.data;
+  const size = a.size;
+  const storage = ArrayStorage.empty([size], a.dtype as DType);
+  const data = storage.data;
+  (data as unknown as { set(src: ArrayLike<number | bigint>): void }).set(
+    srcData as unknown as ArrayLike<number | bigint>
   );
   return fromStorage(storage);
 }
@@ -609,12 +687,24 @@ export function diag(v: NDArrayCore, k: number = 0): NDArrayCore {
     const n = dim0 + Math.abs(k);
     const result = zeros([n, n], dtype);
     const resultData = result.data;
+    const isComplex = isComplexDType(dtype);
 
     for (let i = 0; i < dim0; i++) {
       const row = k >= 0 ? i : i - k;
       const col = k >= 0 ? i + k : i;
       if (row >= 0 && row < n && col >= 0 && col < n) {
-        (resultData as Float64Array)[row * n + col] = data[i] as number;
+        if (isComplex) {
+          const physSrc = i * 2;
+          const physDst = (row * n + col) * 2;
+          (resultData as Float64Array | Float32Array)[physDst] = (
+            data as Float64Array | Float32Array
+          )[physSrc]!;
+          (resultData as Float64Array | Float32Array)[physDst + 1] = (
+            data as Float64Array | Float32Array
+          )[physSrc + 1]!;
+        } else {
+          (resultData as Float64Array)[row * n + col] = data[i] as number;
+        }
       }
     }
     return result;
@@ -629,6 +719,22 @@ export function diag(v: NDArrayCore, k: number = 0): NDArrayCore {
 
     if (diagLen <= 0) {
       return array([], dtype);
+    }
+
+    const isComplex = isComplexDType(dtype);
+    if (isComplex) {
+      const resultStorage = ArrayStorage.empty([diagLen], dtype);
+      const resultData = resultStorage.data as Float64Array | Float32Array;
+      for (let i = 0; i < diagLen; i++) {
+        const row = k >= 0 ? i : i - k;
+        const col = k >= 0 ? i + k : i;
+        if (row >= 0 && row < rows && col >= 0 && col < cols) {
+          const physSrc = (row * cols + col) * 2;
+          resultData[i * 2] = (data as Float64Array | Float32Array)[physSrc]!;
+          resultData[i * 2 + 1] = (data as Float64Array | Float32Array)[physSrc + 1]!;
+        }
+      }
+      return new NDArrayCore(resultStorage);
     }
 
     const resultArr: number[] = [];
@@ -660,11 +766,31 @@ export function tri(
   const cols = M ?? N;
   const result = zeros([N, cols], dtype);
   const data = result.data;
+  const complexDtype = dtype === 'complex128' || dtype === 'complex64';
+  const bigIntDtype = dtype === 'int64' || dtype === 'uint64';
 
-  for (let i = 0; i < N; i++) {
-    for (let j = 0; j <= Math.min(i + k, cols - 1); j++) {
-      if (j >= 0) {
-        (data as Float64Array)[i * cols + j] = 1;
+  if (complexDtype) {
+    const f64 = data as Float64Array;
+    for (let i = 0; i < N; i++) {
+      for (let j = 0; j <= Math.min(i + k, cols - 1); j++) {
+        if (j >= 0) {
+          const idx = (i * cols + j) * 2;
+          f64[idx] = 1;
+          f64[idx + 1] = 0;
+        }
+      }
+    }
+  } else if (bigIntDtype) {
+    const big = data as unknown as BigInt64Array;
+    for (let i = 0; i < N; i++) {
+      for (let j = 0; j <= Math.min(i + k, cols - 1); j++) {
+        if (j >= 0) big[i * cols + j] = 1n;
+      }
+    }
+  } else {
+    for (let i = 0; i < N; i++) {
+      for (let j = 0; j <= Math.min(i + k, cols - 1); j++) {
+        if (j >= 0) (data as Float64Array)[i * cols + j] = 1;
       }
     }
   }
@@ -685,14 +811,25 @@ export function tril(m: NDArrayCore, k: number = 0): NDArrayCore {
   const batchSize = shape.slice(0, -2).reduce((a, b) => a * b, 1);
   const matrixSize = rows * cols;
   const isBigInt = data instanceof BigInt64Array || data instanceof BigUint64Array;
+  const isComplex = m.dtype === 'complex128' || m.dtype === 'complex64';
 
+  // Zero the upper triangle using bulk fill per row segment
   for (let b = 0; b < batchSize; b++) {
     const offset = b * matrixSize;
     for (let i = 0; i < rows; i++) {
-      for (let j = i + k + 1; j < cols; j++) {
-        if (isBigInt) (data as BigInt64Array | BigUint64Array)[offset + i * cols + j] = 0n;
-        else
-          (data as Exclude<typeof data, BigInt64Array | BigUint64Array>)[offset + i * cols + j] = 0;
+      const logicalStart = Math.max(0, Math.min(i + k + 1, cols));
+      const logicalEnd = cols;
+      if (logicalStart < logicalEnd) {
+        if (isComplex) {
+          // Complex: each element is 2 entries in the typed array
+          const physStart = (offset + i * cols + logicalStart) * 2;
+          const physEnd = (offset + i * cols + logicalEnd) * 2;
+          data.fill(0 as never, physStart, physEnd);
+        } else {
+          const start = offset + i * cols + logicalStart;
+          const end = offset + i * cols + logicalEnd;
+          data.fill(isBigInt ? (0n as never) : (0 as never), start, end);
+        }
       }
     }
   }
@@ -713,14 +850,24 @@ export function triu(m: NDArrayCore, k: number = 0): NDArrayCore {
   const batchSize = shape.slice(0, -2).reduce((a, b) => a * b, 1);
   const matrixSize = rows * cols;
   const isBigInt = data instanceof BigInt64Array || data instanceof BigUint64Array;
+  const isComplex = m.dtype === 'complex128' || m.dtype === 'complex64';
 
+  // Zero the lower triangle using bulk fill per row segment
   for (let b = 0; b < batchSize; b++) {
     const offset = b * matrixSize;
     for (let i = 0; i < rows; i++) {
-      for (let j = 0; j < Math.min(i + k, cols); j++) {
-        if (isBigInt) (data as BigInt64Array | BigUint64Array)[offset + i * cols + j] = 0n;
-        else
-          (data as Exclude<typeof data, BigInt64Array | BigUint64Array>)[offset + i * cols + j] = 0;
+      const logicalEnd = Math.max(0, Math.min(i + k, cols));
+      const logicalStart = 0;
+      if (logicalStart < logicalEnd) {
+        if (isComplex) {
+          const physStart = (offset + i * cols + logicalStart) * 2;
+          const physEnd = (offset + i * cols + logicalEnd) * 2;
+          data.fill(0 as never, physStart, physEnd);
+        } else {
+          const start = offset + i * cols + logicalStart;
+          const end = offset + i * cols + logicalEnd;
+          data.fill(isBigInt ? (0n as never) : (0 as never), start, end);
+        }
       }
     }
   }
@@ -732,14 +879,35 @@ export function vander(x: NDArrayCore, N?: number, increasing: boolean = false):
   const n = x.size;
   const cols = N ?? n;
   const data = x.data;
-  const result = zeros([n, cols], x.dtype as DType);
+  // NumPy vander promotes: float→float64, int/bool→int64, complex64→complex128
+  const dt = x.dtype as DType;
+  const outDtype: DType =
+    dt === 'complex128'
+      ? 'complex128'
+      : dt === 'complex64'
+        ? 'complex128'
+        : dt === 'float64' || dt === 'float32' || dt === 'float16' || dt === 'uint64'
+          ? 'float64'
+          : 'int64';
+  const result = zeros([n, cols], outDtype);
   const resultData = result.data;
+  const isBigInt = outDtype === 'int64';
+  const isComplex = outDtype === 'complex128';
 
   for (let i = 0; i < n; i++) {
-    const val = data[i] as number;
+    const val = Number(typeof data[i] === 'bigint' ? data[i] : data[isComplex ? i * 2 : i]);
     for (let j = 0; j < cols; j++) {
       const exp = increasing ? j : cols - 1 - j;
-      (resultData as Float64Array)[i * cols + j] = Math.pow(val, exp);
+      const v = Math.pow(val, exp);
+      const idx = i * cols + j;
+      if (isBigInt) {
+        (resultData as unknown as BigInt64Array)[idx] = BigInt(Math.round(v));
+      } else if (isComplex) {
+        (resultData as Float64Array)[idx * 2] = v;
+        (resultData as Float64Array)[idx * 2 + 1] = 0;
+      } else {
+        (resultData as Float64Array)[idx] = v;
+      }
     }
   }
 
@@ -789,18 +957,23 @@ export function fromfunction(
   dtype: DType = DEFAULT_DTYPE
 ): NDArrayCore {
   const size = shape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Unsupported dtype: ${dtype}`);
+  if (dtype === 'bool' && size > 2) {
+    throw new TypeError(
+      'arange() is only supported for booleans when the result has at most length 2.'
+    );
   }
+  const storage = ArrayStorage.empty(shape, dtype);
+  const data = storage.data;
 
-  const data = new Constructor(size);
   const strides: number[] = [];
   let strideVal = 1;
   for (let i = shape.length - 1; i >= 0; i--) {
     strides.unshift(strideVal);
     strideVal *= shape[i]!;
   }
+
+  const complexDtype = isComplexDType(dtype);
+  const bigIntDtype = isBigIntDType(dtype);
 
   for (let flatIdx = 0; flatIdx < size; flatIdx++) {
     const indices: number[] = [];
@@ -809,10 +982,17 @@ export function fromfunction(
       indices.push(Math.floor(remaining / strides[i]!));
       remaining = remaining % strides[i]!;
     }
-    (data as Float64Array)[flatIdx] = func(...indices);
+    const val = func(...indices);
+    if (complexDtype) {
+      (data as Float64Array)[flatIdx * 2] = val;
+      (data as Float64Array)[flatIdx * 2 + 1] = 0;
+    } else if (bigIntDtype) {
+      (data as unknown as BigInt64Array)[flatIdx] = BigInt(Math.round(val));
+    } else {
+      (data as Float64Array)[flatIdx] = val;
+    }
   }
 
-  const storage = ArrayStorage.fromData(data, shape, dtype);
   return fromStorage(storage);
 }
 

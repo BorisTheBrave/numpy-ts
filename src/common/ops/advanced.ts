@@ -6,12 +6,21 @@
  */
 
 import { ArrayStorage, computeStrides } from '../storage';
-import { getTypedArrayConstructor, isBigIntDType, isComplexDType, type TypedArray } from '../dtype';
+import {
+  getTypedArrayConstructor,
+  isBigIntDType,
+  isComplexDType,
+  type DType,
+  type TypedArray,
+} from '../dtype';
 import { computeBroadcastShape, broadcastTo, broadcastShapes } from '../broadcasting';
 import { Complex } from '../complex';
 import { parseSlice } from '../slicing';
-import { expandEllipsis, multiIndexToLinear } from '../internal/indexing';
+import { expandEllipsis } from '../internal/indexing';
 import { slice as storageSlice, transpose as storageTranspose } from './shape';
+import { wasmIndices } from '../wasm/indices';
+import { wasmTakeAlongAxis2D } from '../wasm/gather';
+import { wasmUnravelIndex } from '../wasm/unravel_index';
 
 /**
  * Broadcast an array to a given shape
@@ -101,25 +110,28 @@ export function take(storage: ArrayStorage, indices: number[], axis?: number): A
 
     // Create output array
     const outputSize = indices.length;
-    const Constructor = getTypedArrayConstructor(dtype);
-    if (!Constructor) {
-      throw new Error(`Cannot take from array with dtype ${dtype}`);
-    }
-    const outputData = new Constructor(outputSize);
+    const result = ArrayStorage.empty([outputSize], dtype);
+    const outputData = result.data;
 
+    const isComplex = isComplexDType(dtype);
     for (let i = 0; i < outputSize; i++) {
       let idx = indices[i]!;
       if (idx < 0) idx = flatSize + idx;
-      const value = storage.iget(idx);
 
-      if (isBigIntDType(dtype)) {
-        (outputData as BigInt64Array | BigUint64Array)[i] = value as bigint;
+      if (isComplex) {
+        const value = storage.iget(idx) as Complex;
+        (outputData as Float64Array | Float32Array)[i * 2] = value.re;
+        (outputData as Float64Array | Float32Array)[i * 2 + 1] = value.im;
+      } else if (isBigIntDType(dtype)) {
+        (outputData as BigInt64Array | BigUint64Array)[i] = storage.iget(idx) as bigint;
       } else {
-        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = value as number;
+        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = storage.iget(
+          idx
+        ) as number;
       }
     }
 
-    return ArrayStorage.fromData(outputData, [outputSize], dtype);
+    return result;
   }
 
   // Take along specified axis
@@ -145,11 +157,8 @@ export function take(storage: ArrayStorage, indices: number[], axis?: number): A
   outputShape[normalizedAxis] = indices.length;
 
   const outputSize = outputShape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot take from array with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
+  const result = ArrayStorage.empty(outputShape, dtype);
+  const outputData = result.data;
   const outputStrides = computeStrides(outputShape);
 
   // Iterate through output positions
@@ -170,7 +179,11 @@ export function take(storage: ArrayStorage, indices: number[], axis?: number): A
       outIdx += outputIndices[d]! * outputStrides[d]!;
     }
 
-    if (isBigIntDType(dtype)) {
+    if (isComplexDType(dtype)) {
+      const c = value as Complex;
+      (outputData as Float64Array | Float32Array)[outIdx * 2] = c.re;
+      (outputData as Float64Array | Float32Array)[outIdx * 2 + 1] = c.im;
+    } else if (isBigIntDType(dtype)) {
       (outputData as BigInt64Array | BigUint64Array)[outIdx] = value as bigint;
     } else {
       (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[outIdx] = value as number;
@@ -186,7 +199,7 @@ export function take(storage: ArrayStorage, indices: number[], axis?: number): A
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return result;
 }
 
 /**
@@ -278,11 +291,8 @@ export function choose(indexStorage: ArrayStorage, choices: ArrayStorage[]): Arr
 
   // Create output array
   const outputSize = broadcastedShape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot choose with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
+  const result = ArrayStorage.empty(broadcastedShape, dtype);
+  const outputData = result.data;
 
   // Fill output
   for (let i = 0; i < outputSize; i++) {
@@ -301,7 +311,7 @@ export function choose(indexStorage: ArrayStorage, choices: ArrayStorage[]): Arr
     }
   }
 
-  return ArrayStorage.fromData(outputData, broadcastedShape, dtype);
+  return result;
 }
 
 /**
@@ -324,6 +334,22 @@ export function array_equal(a: ArrayStorage, b: ArrayStorage, equal_nan: boolean
   for (let i = 0; i < size; i++) {
     const aVal = a.iget(i);
     const bVal = b.iget(i);
+
+    // Complex: compare re/im parts
+    const aIsComplex = typeof aVal === 'object' && aVal !== null && 're' in aVal;
+    const bIsComplex = typeof bVal === 'object' && bVal !== null && 're' in bVal;
+    if (aIsComplex || bIsComplex) {
+      const aRe = aIsComplex ? (aVal as { re: number; im: number }).re : Number(aVal);
+      const aIm = aIsComplex ? (aVal as { re: number; im: number }).im : 0;
+      const bRe = bIsComplex ? (bVal as { re: number; im: number }).re : Number(bVal);
+      const bIm = bIsComplex ? (bVal as { re: number; im: number }).im : 0;
+
+      if (equal_nan && isNaN(aRe) && isNaN(bRe) && isNaN(aIm) && isNaN(bIm)) continue;
+      if (equal_nan && aRe === bRe && isNaN(aIm) && isNaN(bIm)) continue;
+      if (equal_nan && isNaN(aRe) && isNaN(bRe) && aIm === bIm) continue;
+      if (aRe !== bRe || aIm !== bIm) return false;
+      continue;
+    }
 
     // Handle NaN comparison
     if (equal_nan) {
@@ -350,6 +376,10 @@ export function take_along_axis(
   indices: ArrayStorage,
   axis: number
 ): ArrayStorage {
+  // WASM fast path for 2D along axis 0
+  const wasmResult = wasmTakeAlongAxis2D(storage, indices, axis);
+  if (wasmResult) return wasmResult;
+
   const shape = storage.shape;
   const ndim = shape.length;
   const dtype = storage.dtype;
@@ -382,24 +412,35 @@ export function take_along_axis(
   // Output shape matches indices shape
   const outputShape = Array.from(indicesShape);
   const outputSize = outputShape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot take_along_axis with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
+  const result = ArrayStorage.empty(outputShape, dtype);
+  const outputData = result.data;
   const inputStrides = computeStrides(shape);
   const indicesStrides = computeStrides(indicesShape);
 
   const axisSize = shape[normalizedAxis]!;
 
-  // Iterate through output positions
+  // Precompute output strides for flat→multi-index conversion
+  const outputStrides = computeStrides(outputShape);
+
+  // Reusable multi-index (avoids per-element allocation)
+  const multiIdx = new Array(ndim);
+
+  // Pre-extract contiguous data for fast paths
+  const isBigInt = isBigIntDType(dtype);
+  const isComplex = isComplexDType(dtype);
+  const inputContiguous = storage.isCContiguous;
+  const indicesContiguous = indices.isCContiguous;
+  const inputData = storage.data;
+  const inputOff = storage.offset;
+  const indicesData = indices.data;
+  const indicesOff = indices.offset;
+
   for (let outIdx = 0; outIdx < outputSize; outIdx++) {
-    // Convert outIdx to multi-index in output shape
-    const multiIdx = new Array(ndim);
+    // Convert outIdx to multi-index using precomputed strides (no allocation)
     let remaining = outIdx;
-    for (let d = ndim - 1; d >= 0; d--) {
-      multiIdx[d] = remaining % outputShape[d]!;
-      remaining = Math.floor(remaining / outputShape[d]!);
+    for (let d = 0; d < ndim; d++) {
+      multiIdx[d] = (remaining / outputStrides[d]!) | 0;
+      remaining -= multiIdx[d]! * outputStrides[d]!;
     }
 
     // Get the index value from indices array
@@ -408,32 +449,55 @@ export function take_along_axis(
       const idx = indicesShape[d] === 1 ? 0 : multiIdx[d]!;
       indicesLinearIdx += idx * indicesStrides[d]!;
     }
-    let indexValue = Number(indices.iget(indicesLinearIdx));
+    let indexValue = indicesContiguous
+      ? Number(indicesData[indicesOff + indicesLinearIdx])
+      : Number(indices.iget(indicesLinearIdx));
     if (indexValue < 0) indexValue = axisSize + indexValue;
-    if (indexValue < 0 || indexValue >= axisSize) {
-      throw new Error(
-        `index ${indexValue} is out of bounds for axis ${normalizedAxis} with size ${axisSize}`
-      );
-    }
 
-    // Compute source index
-    const sourceMultiIdx = [...multiIdx];
-    sourceMultiIdx[normalizedAxis] = indexValue;
+    // Compute source linear index (replace axis dimension with index value)
     let srcLinearIdx = 0;
     for (let d = 0; d < ndim; d++) {
-      const idx = shape[d] === 1 ? 0 : sourceMultiIdx[d]!;
+      const idx = d === normalizedAxis ? indexValue : shape[d] === 1 ? 0 : multiIdx[d]!;
       srcLinearIdx += idx * inputStrides[d]!;
     }
 
-    const value = storage.iget(srcLinearIdx);
-    if (isBigIntDType(dtype)) {
-      (outputData as BigInt64Array | BigUint64Array)[outIdx] = value as bigint;
+    if (isComplex) {
+      // Complex: copy both re and im components
+      if (inputContiguous) {
+        const physSrc = (inputOff + srcLinearIdx) * 2;
+        (outputData as Float64Array | Float32Array)[outIdx * 2] = (
+          inputData as Float64Array | Float32Array
+        )[physSrc]!;
+        (outputData as Float64Array | Float32Array)[outIdx * 2 + 1] = (
+          inputData as Float64Array | Float32Array
+        )[physSrc + 1]!;
+      } else {
+        const value = storage.iget(srcLinearIdx) as Complex;
+        (outputData as Float64Array | Float32Array)[outIdx * 2] = value.re;
+        (outputData as Float64Array | Float32Array)[outIdx * 2 + 1] = value.im;
+      }
+    } else if (inputContiguous) {
+      if (isBigInt) {
+        (outputData as BigInt64Array | BigUint64Array)[outIdx] = (
+          inputData as BigInt64Array | BigUint64Array
+        )[inputOff + srcLinearIdx]!;
+      } else {
+        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[outIdx] = (
+          inputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>
+        )[inputOff + srcLinearIdx]!;
+      }
     } else {
-      (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[outIdx] = value as number;
+      const value = storage.iget(srcLinearIdx);
+      if (isBigInt) {
+        (outputData as BigInt64Array | BigUint64Array)[outIdx] = value as bigint;
+      } else {
+        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[outIdx] =
+          value as number;
+      }
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return result;
 }
 
 /**
@@ -603,11 +667,8 @@ export function compress(
       }
     }
 
-    const Constructor = getTypedArrayConstructor(dtype);
-    if (!Constructor) {
-      throw new Error(`Cannot compress with dtype ${dtype}`);
-    }
-    const outputData = new Constructor(trueCount);
+    const compressResult = ArrayStorage.empty([trueCount], dtype);
+    const outputData = compressResult.data;
 
     // Second pass: copy values
     let outIdx = 0;
@@ -643,7 +704,7 @@ export function compress(
       }
     }
 
-    return ArrayStorage.fromData(outputData, [trueCount], dtype);
+    return compressResult;
   }
 
   // Compress along axis - optimized version
@@ -652,13 +713,16 @@ export function compress(
     throw new Error(`axis ${axis} is out of bounds for array of dimension ${ndim}`);
   }
 
-  // Build boolean array and axis mapping in one pass
+  // Build axis index mapping from condition
   const axisSize = shape[normalizedAxis]!;
   const maxLen = Math.min(condition.size, axisSize);
   const axisMap: number[] = [];
+  const condContiguous = condition.isCContiguous;
+  const condData = condition.data;
+  const condOff = condition.offset;
 
   for (let i = 0; i < maxLen; i++) {
-    if (condition.iget(i)) {
+    if (condContiguous ? condData[condOff + i] : condition.iget(i)) {
       axisMap.push(i);
     }
   }
@@ -668,13 +732,9 @@ export function compress(
   // Output shape
   const outputShape = [...shape];
   outputShape[normalizedAxis] = trueCount;
-  const outputSize = outputShape.reduce((a, b) => a * b, 1);
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot compress with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
+  const compressAxisResult = ArrayStorage.empty(outputShape, dtype);
+  const outputData = compressAxisResult.data;
 
   const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
   const outerSize = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
@@ -684,29 +744,14 @@ export function compress(
   if (inputContiguous) {
     const inputData = storage.data;
     const inputOff = storage.offset;
-    if (isBigInt) {
-      const outTyped = outputData as BigInt64Array | BigUint64Array;
-      const inTyped = inputData as BigInt64Array | BigUint64Array;
-      for (let outer = 0; outer < outerSize; outer++) {
-        for (let axisIdx = 0; axisIdx < trueCount; axisIdx++) {
-          const inputAxisIdx = axisMap[axisIdx]!;
-          for (let inner = 0; inner < innerSize; inner++) {
-            const flatIdx = outer * axisSize * innerSize + inputAxisIdx * innerSize + inner;
-            outTyped[outIdx++] = inTyped[inputOff + flatIdx]!;
-          }
-        }
-      }
-    } else {
-      const outTyped = outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-      const inTyped = inputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-      for (let outer = 0; outer < outerSize; outer++) {
-        for (let axisIdx = 0; axisIdx < trueCount; axisIdx++) {
-          const inputAxisIdx = axisMap[axisIdx]!;
-          for (let inner = 0; inner < innerSize; inner++) {
-            const flatIdx = outer * axisSize * innerSize + inputAxisIdx * innerSize + inner;
-            outTyped[outIdx++] = inTyped[inputOff + flatIdx]!;
-          }
-        }
+    // Bulk copy: each selected axis slice is innerSize contiguous elements
+    for (let outer = 0; outer < outerSize; outer++) {
+      const outerOff = inputOff + outer * axisSize * innerSize;
+      for (let axisIdx = 0; axisIdx < trueCount; axisIdx++) {
+        const srcStart = outerOff + axisMap[axisIdx]! * innerSize;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        outputData.set(inputData.subarray(srcStart, srcStart + innerSize) as any, outIdx);
+        outIdx += innerSize;
       }
     }
   } else {
@@ -728,7 +773,7 @@ export function compress(
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return compressAxisResult;
 }
 
 /**
@@ -759,20 +804,18 @@ export function select(
 
   const dtype = choicelist[0]!.dtype;
   const outputSize = outputShape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot select with dtype ${dtype}`);
-  }
 
   // Initialize with default value
-  let defaultVal: number | bigint = defaultValue;
-  if (isBigIntDType(dtype)) {
-    defaultVal = typeof defaultValue === 'bigint' ? defaultValue : BigInt(defaultValue);
-  } else {
-    defaultVal = typeof defaultValue === 'bigint' ? Number(defaultValue) : defaultValue;
-  }
+  const defaultVal: number | bigint = isBigIntDType(dtype)
+    ? typeof defaultValue === 'bigint'
+      ? defaultValue
+      : BigInt(defaultValue)
+    : typeof defaultValue === 'bigint'
+      ? Number(defaultValue)
+      : defaultValue;
 
-  const outputData = new Constructor(outputSize);
+  const selectResult = ArrayStorage.empty(outputShape, dtype);
+  const outputData = selectResult.data;
   for (let i = 0; i < outputSize; i++) {
     if (isBigIntDType(dtype)) {
       (outputData as BigInt64Array | BigUint64Array)[i] = defaultVal as bigint;
@@ -800,7 +843,7 @@ export function select(
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return selectResult;
 }
 
 /**
@@ -854,14 +897,16 @@ export function diag_indices(n: number, ndim: number = 2): ArrayStorage[] {
     throw new Error('ndim must be at least 1');
   }
 
-  const indices = new Int32Array(n);
+  const indices = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     indices[i] = i;
   }
 
   const result: ArrayStorage[] = [];
   for (let d = 0; d < ndim; d++) {
-    result.push(ArrayStorage.fromData(new Int32Array(indices), [n], 'int32'));
+    const dimResult = ArrayStorage.empty([n], 'float64');
+    (dimResult.data as Float64Array).set(indices);
+    result.push(dimResult);
   }
 
   return result;
@@ -907,10 +952,11 @@ export function tril_indices(n: number, k: number = 0, m?: number): ArrayStorage
     }
   }
 
-  return [
-    ArrayStorage.fromData(new Int32Array(rows), [rows.length], 'int32'),
-    ArrayStorage.fromData(new Int32Array(colIndices), [colIndices.length], 'int32'),
-  ];
+  const rowResult = ArrayStorage.empty([rows.length], 'float64');
+  (rowResult.data as Float64Array).set(rows);
+  const colResult = ArrayStorage.empty([colIndices.length], 'float64');
+  (colResult.data as Float64Array).set(colIndices);
+  return [rowResult, colResult];
 }
 
 /**
@@ -942,10 +988,11 @@ export function triu_indices(n: number, k: number = 0, m?: number): ArrayStorage
     }
   }
 
-  return [
-    ArrayStorage.fromData(new Int32Array(rows), [rows.length], 'int32'),
-    ArrayStorage.fromData(new Int32Array(colIndices), [colIndices.length], 'int32'),
-  ];
+  const rowResult = ArrayStorage.empty([rows.length], 'float64');
+  (rowResult.data as Float64Array).set(rows);
+  const colResult = ArrayStorage.empty([colIndices.length], 'float64');
+  (colResult.data as Float64Array).set(colIndices);
+  return [rowResult, colResult];
 }
 
 /**
@@ -966,11 +1013,13 @@ export function triu_indices_from(storage: ArrayStorage, k: number = 0): ArraySt
  */
 export function mask_indices(
   n: number,
-  mask_func: (n: number, k: number) => ArrayStorage,
+  mask_func: (m: ArrayStorage, k: number) => ArrayStorage,
   k: number = 0
 ): ArrayStorage[] {
-  // Generate the mask using the mask function
-  const mask = mask_func(n, k);
+  // Generate the mask by applying mask_func to an n×n ones matrix (matches NumPy)
+  const ones = ArrayStorage.empty([n, n], 'float64');
+  (ones.data as Float64Array).fill(1);
+  const mask = mask_func(ones, k);
   const maskShape = mask.shape;
 
   if (maskShape.length !== 2 || maskShape[0] !== n || maskShape[1] !== n) {
@@ -989,55 +1038,65 @@ export function mask_indices(
     }
   }
 
-  return [
-    ArrayStorage.fromData(new Int32Array(rows), [rows.length], 'int32'),
-    ArrayStorage.fromData(new Int32Array(cols), [cols.length], 'int32'),
-  ];
+  const rowResult = ArrayStorage.empty([rows.length], 'float64');
+  (rowResult.data as Float64Array).set(rows);
+  const colResult = ArrayStorage.empty([cols.length], 'float64');
+  (colResult.data as Float64Array).set(cols);
+  return [rowResult, colResult];
 }
 
 /**
  * Return array representing indices of a grid
  */
-export function indices(
-  dimensions: number[],
-  dtype: 'int32' | 'int64' | 'float64' = 'int32'
-): ArrayStorage {
-  const ndim = dimensions.length;
-  const outputShape = [ndim, ...dimensions];
-  const outputSize = outputShape.reduce((a, b) => a * b, 1);
-
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot create indices with dtype ${dtype}`);
+export function indices(dimensions: number[], dtype: string = 'float64'): ArrayStorage {
+  // WASM fast path for 2D/3D int32 grids
+  if (dtype === 'int32' || dtype === 'int64' || dtype === 'float64') {
+    const wasmResult = wasmIndices(dimensions, dtype);
+    if (wasmResult) return wasmResult;
   }
 
-  const outputData = new Constructor(outputSize);
+  const ndim = dimensions.length;
   const gridSize = dimensions.reduce((a, b) => a * b, 1);
 
-  // For each dimension, fill the corresponding slice
+  if (dtype === 'bool' && gridSize > 2) {
+    throw new TypeError(
+      'arange() is only supported for booleans when the result has at most length 2.'
+    );
+  }
+
+  const outputShape = [ndim, ...dimensions];
+  const isComplex = dtype === 'complex128' || dtype === 'complex64';
+  const isBigInt = dtype === 'int64' || dtype === 'uint64';
+
+  const indicesResult = ArrayStorage.empty(outputShape, dtype as DType);
+  const outputData = indicesResult.data;
+
+  // Precompute strides for converting flat index → per-dimension index
+  const strides = new Array(ndim);
+  strides[ndim - 1] = 1;
+  for (let i = ndim - 2; i >= 0; i--) {
+    strides[i] = strides[i + 1]! * dimensions[i + 1]!;
+  }
+
   for (let d = 0; d < ndim; d++) {
     const sliceOffset = d * gridSize;
+    const dimSize = dimensions[d]!;
+    const stride = strides[d]!;
 
-    // Iterate through grid positions
     for (let gridIdx = 0; gridIdx < gridSize; gridIdx++) {
-      // Convert gridIdx to multi-index
-      const multiIdx = new Array(ndim);
-      let remaining = gridIdx;
-      for (let i = ndim - 1; i >= 0; i--) {
-        multiIdx[i] = remaining % dimensions[i]!;
-        remaining = Math.floor(remaining / dimensions[i]!);
-      }
-
-      const value = multiIdx[d]!;
-      if (dtype === 'int64') {
-        (outputData as BigInt64Array)[sliceOffset + gridIdx] = BigInt(value);
+      const val = Math.floor(gridIdx / stride) % dimSize;
+      if (isComplex) {
+        (outputData as Float64Array)[(sliceOffset + gridIdx) * 2] = val;
+        (outputData as Float64Array)[(sliceOffset + gridIdx) * 2 + 1] = 0;
+      } else if (isBigInt) {
+        (outputData as unknown as BigInt64Array)[sliceOffset + gridIdx] = BigInt(val);
       } else {
-        (outputData as Float64Array | Int32Array)[sliceOffset + gridIdx] = value;
+        (outputData as Float64Array)[sliceOffset + gridIdx] = val;
       }
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return indicesResult;
 }
 
 /**
@@ -1048,7 +1107,21 @@ export function ix_(...args: ArrayStorage[]): ArrayStorage[] {
   const result: ArrayStorage[] = [];
 
   for (let i = 0; i < ndim; i++) {
-    const arr = args[i]!;
+    let arr = args[i]!;
+
+    // Bool arrays: treat as mask — convert to indices where True (matches NumPy)
+    if (arr.dtype === 'bool') {
+      const indices: number[] = [];
+      for (let j = 0; j < arr.size; j++) {
+        if (arr.iget(j)) indices.push(j);
+      }
+      const idxArr = ArrayStorage.empty([indices.length], 'int64');
+      for (let j = 0; j < indices.length; j++) {
+        (idxArr.data as unknown as BigInt64Array)[j] = BigInt(indices[j]!);
+      }
+      arr = idxArr;
+    }
+
     const arrSize = arr.size;
     const dtype = arr.dtype;
 
@@ -1056,22 +1129,12 @@ export function ix_(...args: ArrayStorage[]): ArrayStorage[] {
     const shape = new Array(ndim).fill(1);
     shape[i] = arrSize;
 
-    const Constructor = getTypedArrayConstructor(dtype);
-    if (!Constructor) {
-      throw new Error(`Cannot create ix_ with dtype ${dtype}`);
-    }
-
-    const data = new Constructor(arrSize);
+    const ixResult = ArrayStorage.empty(shape, dtype);
     for (let j = 0; j < arrSize; j++) {
-      const value = arr.iget(j);
-      if (isBigIntDType(dtype)) {
-        (data as BigInt64Array | BigUint64Array)[j] = value as bigint;
-      } else {
-        (data as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[j] = value as number;
-      }
+      ixResult.iset(j, arr.iget(j) as number);
     }
 
-    result.push(ArrayStorage.fromData(data, shape, dtype));
+    result.push(ixResult);
   }
 
   return result;
@@ -1095,7 +1158,8 @@ export function ravel_multi_index(
 
   const size = multi_index[0]!.size;
   const ndim = dims.length;
-  const outputData = new Int32Array(size);
+  const ravelResult = ArrayStorage.empty([size], 'float64');
+  const outputData = ravelResult.data as Float64Array;
 
   // Compute strides for row-major (C) order
   const strides = new Array(ndim);
@@ -1125,7 +1189,7 @@ export function ravel_multi_index(
     outputData[i] = flatIdx;
   }
 
-  return ArrayStorage.fromData(outputData, [size], 'int32');
+  return ravelResult;
 }
 
 /**
@@ -1137,6 +1201,12 @@ export function unravel_index(
   order: 'C' | 'F' = 'C'
 ): ArrayStorage[] {
   const ndim = shape.length;
+
+  // WASM fast path: C-order, non-scalar array input
+  if (order === 'C' && typeof indices !== 'number') {
+    const wasmResult = wasmUnravelIndex(indices, shape);
+    if (wasmResult) return wasmResult;
+  }
 
   // Handle scalar input
   let indicesArray: number[];
@@ -1174,8 +1244,8 @@ export function unravel_index(
   // Create output arrays
   const result: ArrayStorage[] = [];
   for (let d = 0; d < ndim; d++) {
-    const data = new Int32Array(size);
-    result.push(ArrayStorage.fromData(data, outputShape.length ? outputShape : [1], 'int32'));
+    const unravelResult = ArrayStorage.empty(outputShape.length ? outputShape : [1], 'float64');
+    result.push(unravelResult);
   }
 
   // Convert each flat index
@@ -1189,13 +1259,13 @@ export function unravel_index(
       for (let d = 0; d < ndim; d++) {
         const coord = Math.floor(flatIdx / strides[d]!);
         flatIdx = flatIdx % strides[d]!;
-        (result[d]!.data as Int32Array)[i] = coord % shape[d]!;
+        (result[d]!.data as Float64Array)[i] = coord % shape[d]!;
       }
     } else {
       for (let d = ndim - 1; d >= 0; d--) {
         const coord = Math.floor(flatIdx / strides[d]!);
         flatIdx = flatIdx % strides[d]!;
-        (result[d]!.data as Int32Array)[i] = coord % shape[d]!;
+        (result[d]!.data as Float64Array)[i] = coord % shape[d]!;
       }
     }
   }
@@ -1204,7 +1274,9 @@ export function unravel_index(
   if (typeof indices === 'number') {
     return result.map((arr) => {
       const value = arr.iget(0);
-      return ArrayStorage.fromData(new Int32Array([Number(value)]), [], 'int32');
+      const scalarResult = ArrayStorage.empty([], 'float64');
+      (scalarResult.data as Float64Array)[0] = Number(value);
+      return scalarResult;
     });
   }
 
@@ -1360,6 +1432,54 @@ export function apply_along_axis(
   }
 
   // For simplicity, we'll handle the 2D case directly
+  const inputDtype = arr.dtype;
+
+  /** Extract a 1D slice and call the function, collecting results */
+  function extractSlice1D(
+    size: number,
+    getFn: (idx: number) => number | bigint | { re: number; im: number }
+  ): ArrayStorage {
+    const slice = ArrayStorage.empty([size], inputDtype);
+    for (let i = 0; i < size; i++) {
+      slice.iset(i, getFn(i) as number);
+    }
+    return slice;
+  }
+
+  const isBigIntOut = (dt: DType) => dt === 'int64' || dt === 'uint64';
+  /** Write a scalar value to a result array, converting to BigInt if needed */
+  function writeScalar(
+    arr: ArrayStorage,
+    idx: number,
+    val: number | bigint | { re: number; im: number } | ArrayStorage
+  ): void {
+    if (typeof val === 'number' && isBigIntOut(arr.dtype as DType)) {
+      arr.iset(idx, BigInt(Math.round(val)));
+    } else {
+      arr.iset(idx, val as number);
+    }
+  }
+
+  /** Determine output dtype: if callback returns ArrayStorage use its dtype,
+   *  otherwise probe the first result to get the scalar dtype from the reduction */
+  /** Check if a callback result is a scalar (number or Complex object) */
+  function isScalarResult(val: ArrayStorage | number | { re: number; im: number }): boolean {
+    if (typeof val === 'number') return true;
+    if (typeof val === 'object' && val !== null && 're' in val && !('size' in val)) return true;
+    return false;
+  }
+
+  function probeOutputDtype(firstResult: ArrayStorage | number): DType {
+    if (!isScalarResult(firstResult)) return (firstResult as ArrayStorage).dtype as DType;
+    // For scalar returns, determine accumulation dtype:
+    // NumPy promotes int→int64, uint→uint64, bool→int64 for reductions; float/complex preserved
+    const dt = inputDtype;
+    if (dt === 'complex128' || dt === 'complex64') return dt as DType;
+    if (dt === 'bool' || dt.startsWith('int')) return 'int64';
+    if (dt.startsWith('uint')) return 'uint64';
+    return dt as DType;
+  }
+
   if (ndim === 2) {
     const [rows, cols] = shape;
 
@@ -1367,35 +1487,28 @@ export function apply_along_axis(
       // Apply function to each column
       const results: (ArrayStorage | number)[] = [];
       for (let c = 0; c < cols!; c++) {
-        // Extract column as 1D array
-        const colData = new Float64Array(rows!);
-        for (let r = 0; r < rows!; r++) {
-          colData[r] = Number(arr.get(r, c));
-        }
-        const colArr = ArrayStorage.fromData(colData, [rows!], 'float64');
-        results.push(func1d(colArr));
+        results.push(func1d(extractSlice1D(rows!, (r) => arr.get(r, c)!)));
       }
 
-      // Determine output shape and build result
       const firstResult = results[0];
       if (firstResult === undefined) {
-        return ArrayStorage.zeros([0], 'float64');
+        return ArrayStorage.zeros([0], inputDtype);
       }
-      if (typeof firstResult === 'number') {
-        // Scalar output for each slice
-        const resultArr = ArrayStorage.zeros([cols!], 'float64');
+      const outDtype = probeOutputDtype(firstResult);
+      if (isScalarResult(firstResult)) {
+        const resultArr = ArrayStorage.zeros([cols!], outDtype);
         for (let c = 0; c < cols!; c++) {
-          resultArr.data[c] = results[c] as number;
+          writeScalar(resultArr, c, results[c] as number);
         }
         return resultArr;
       } else {
-        // Array output for each slice
-        const resultShape = [firstResult.size, cols!];
-        const resultArr = ArrayStorage.zeros(resultShape, 'float64');
+        const arrFirst = firstResult as ArrayStorage;
+        const resultShape = [arrFirst.size, cols!];
+        const resultArr = ArrayStorage.zeros(resultShape, outDtype);
         for (let c = 0; c < cols!; c++) {
           const res = results[c] as ArrayStorage;
           for (let r = 0; r < res.size; r++) {
-            resultArr.data[r * cols! + c] = Number(res.iget(r));
+            resultArr.iset(r * cols! + c, res.iget(r) as number);
           }
         }
         return resultArr;
@@ -1404,35 +1517,28 @@ export function apply_along_axis(
       // Apply function to each row
       const results: (ArrayStorage | number)[] = [];
       for (let r = 0; r < rows!; r++) {
-        // Extract row as 1D array
-        const rowData = new Float64Array(cols!);
-        for (let c = 0; c < cols!; c++) {
-          rowData[c] = Number(arr.get(r, c));
-        }
-        const rowArr = ArrayStorage.fromData(rowData, [cols!], 'float64');
-        results.push(func1d(rowArr));
+        results.push(func1d(extractSlice1D(cols!, (c) => arr.get(r, c)!)));
       }
 
-      // Determine output shape and build result
       const firstResult = results[0];
       if (firstResult === undefined) {
-        return ArrayStorage.zeros([0], 'float64');
+        return ArrayStorage.zeros([0], inputDtype);
       }
-      if (typeof firstResult === 'number') {
-        // Scalar output for each slice
-        const resultArr = ArrayStorage.zeros([rows!], 'float64');
+      const outDtype = probeOutputDtype(firstResult);
+      if (isScalarResult(firstResult)) {
+        const resultArr = ArrayStorage.zeros([rows!], outDtype);
         for (let r = 0; r < rows!; r++) {
-          resultArr.data[r] = results[r] as number;
+          writeScalar(resultArr, r, results[r] as number);
         }
         return resultArr;
       } else {
-        // Array output for each slice
-        const resultShape = [rows!, firstResult.size];
-        const resultArr = ArrayStorage.zeros(resultShape, 'float64');
+        const arrFirst = firstResult as ArrayStorage;
+        const resultShape = [rows!, arrFirst.size];
+        const resultArr = ArrayStorage.zeros(resultShape, outDtype);
         for (let r = 0; r < rows!; r++) {
           const res = results[r] as ArrayStorage;
           for (let c = 0; c < res.size; c++) {
-            resultArr.data[r * res.size + c] = Number(res.iget(c));
+            resultArr.iset(r * res.size + c, res.iget(c) as number);
           }
         }
         return resultArr;
@@ -1480,11 +1586,11 @@ export function apply_along_axis(
   const results: (ArrayStorage | number)[] = [];
   for (let fi = 0; fi < iterSize; fi++) {
     const iterIdx = flatToMultiIter(fi);
-    const sliceData = new Float64Array(axisSize);
+    const sliceArr = ArrayStorage.empty([axisSize], 'float64');
+    const sliceData = sliceArr.data as Float64Array;
     for (let ai = 0; ai < axisSize; ai++) {
       sliceData[ai] = getElem(iterIdx, ai);
     }
-    const sliceArr = ArrayStorage.fromData(sliceData, [axisSize], 'float64');
     results.push(func1d(sliceArr));
   }
 
@@ -1493,18 +1599,20 @@ export function apply_along_axis(
   if (firstResult === undefined) {
     return ArrayStorage.zeros([0], 'float64');
   }
-  if (typeof firstResult === 'number') {
+  if (isScalarResult(firstResult)) {
     // Scalar output: shape = iterShape
-    const resultArr = ArrayStorage.zeros(iterShape, 'float64');
+    const outDtype = probeOutputDtype(firstResult as number);
+    const resultArr = ArrayStorage.zeros(iterShape, outDtype);
     for (let fi = 0; fi < iterSize; fi++) {
-      resultArr.data[fi] = results[fi] as number;
+      writeScalar(resultArr, fi, results[fi] as number);
     }
     return resultArr;
   } else {
     // Array output: shape = iterShape + firstResult.shape
-    const outShape = [...iterShape, ...Array.from(firstResult.shape)];
-    const resultArr = ArrayStorage.zeros(outShape, 'float64');
-    const sliceSize = firstResult.size;
+    const arrResult = firstResult as ArrayStorage;
+    const outShape = [...iterShape, ...Array.from(arrResult.shape)];
+    const resultArr = ArrayStorage.zeros(outShape, arrResult.dtype);
+    const sliceSize = arrResult.size;
     for (let fi = 0; fi < iterSize; fi++) {
       const res = results[fi] as ArrayStorage;
       for (let si = 0; si < sliceSize; si++) {
@@ -1566,7 +1674,15 @@ export function apply_over_axes(
  * @returns True if arrays may share memory
  */
 export function may_share_memory(a: ArrayStorage, b: ArrayStorage): boolean {
-  // In JavaScript, we can check if the underlying typed arrays share the same buffer
+  // For WASM-backed arrays, all share the same WebAssembly.Memory buffer,
+  // so we need a byte-range overlap check instead of buffer identity.
+  if (a.isWasmBacked && b.isWasmBacked) {
+    const aStart = a.data.byteOffset;
+    const aEnd = aStart + a.data.byteLength;
+    const bStart = b.data.byteOffset;
+    const bEnd = bStart + b.data.byteLength;
+    return aStart < bEnd && bStart < aEnd;
+  }
   return a.data.buffer === b.data.buffer;
 }
 
@@ -1650,8 +1766,20 @@ export function seterr(
 
 type StorageIndex = number | string | number[] | ArrayStorage;
 
+// Simple conversion utility
 function numberArrayToStorage(values: number[]): ArrayStorage {
   return ArrayStorage.fromData(new Int32Array(values), [values.length], 'int32');
+}
+
+// Gets the buffer index assuming row-major order
+function multiIndexToLinear(indices: number[], shape: readonly number[]): number {
+  let linearIdx = 0;
+  let stride = 1;
+  for (let i = indices.length - 1; i >= 0; i--) {
+    linearIdx += indices[i]! * stride;
+    stride *= shape[i]!;
+  }
+  return linearIdx;
 }
 
 /**

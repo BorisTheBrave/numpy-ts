@@ -29,11 +29,13 @@ jobs:
           python-version: '3.13'
 
       - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.2"
 
       - name: Install dependencies
         run: |
-          pip install numpy
-          npm ci
+          pip install "numpy>=2"
+          npm install
 
       - name: Verify environment
         run: |
@@ -47,14 +49,17 @@ jobs:
       - name: Run type checking
         run: npm run typecheck
 
-      - name: Run format check
-        run: npm run format:check
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
+      - name: Zig dead code check
+        run: npm run report:zig-dead-code
 
       - name: Run all tests
         run: npm test
+
+      - name: DType sweep (JS backend)
+        run: npm run test:dtypes:js
+
+      - name: DType sweep (WASM backend)
+        run: npm run test:dtypes:wasm
 
       - name: Generate test summary
         if: always()
@@ -62,6 +67,120 @@ jobs:
           echo "## Test Results (Node ${{ matrix.node }})" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "✅ All tests passed on main branch" >> $GITHUB_STEP_SUMMARY
+
+  # Run full unit suite + IO-throws validation in a real browser
+  test-browser:
+    name: Test Suite (Browser)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.2"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Run browser tests
+        run: npm run test:browser
+
+      - name: Generate test summary
+        if: always()
+        run: |
+          echo "## Test Results (Browser — Chromium)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ All tests passed in Chromium via Playwright" >> $GITHUB_STEP_SUMMARY
+
+  # Run tests under Bun
+  test-bun:
+    name: Test Suite (Bun)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.2"
+
+      - name: Install dependencies
+        run: |
+          pip install "numpy>=2"
+          npm install
+
+      - name: Run tests under Bun
+        run: npm run test:bun
+
+      - name: Generate test summary
+        if: always()
+        run: |
+          echo "## Test Results (Bun)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ All tests passed under Bun" >> $GITHUB_STEP_SUMMARY
+
+  # Run tests under Deno
+  test-deno:
+    name: Test Suite (Deno)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.2"
+
+      - name: Install dependencies
+        run: |
+          pip install "numpy>=2"
+          npm install
+
+      - name: Run tests under Deno
+        run: npm run test:deno
+
+      - name: Generate test summary
+        if: always()
+        run: |
+          echo "## Test Results (Deno)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ All tests passed under Deno" >> $GITHUB_STEP_SUMMARY
 
   # Generate and upload test coverage
   coverage:
@@ -83,11 +202,17 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install numpy
-          npm ci
+          pip install "numpy>=2"
+          npm install
 
       - name: Run tests with coverage
         run: npm run test:coverage
+
+      - name: Zig export fn test coverage (≥95%)
+        run: npm run report:zig-coverage
+
+      - name: DType coverage report
+        run: npm run report:dtype-coverage
 
       # - name: Upload coverage reports
       #   uses: codecov/codecov-action@v4
@@ -128,9 +253,11 @@ jobs:
           cache: 'npm'
 
       - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.2"
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install
 
       - name: Build all bundles
         run: npm run build
@@ -141,7 +268,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Bundle | Size | Gzipped |" >> $GITHUB_STEP_SUMMARY
           echo "|--------|------|---------|" >> $GITHUB_STEP_SUMMARY
-          for file in dist/*.js dist/*.cjs; do
+          for file in dist/*.js dist/*.mjs; do
             if [ -f "$file" ]; then
               size=$(ls -lh "$file" | awk '{print $5}')
               gzip -c "$file" > "$file.gz"

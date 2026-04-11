@@ -2,7 +2,7 @@
  * DType (Data Type) system for numpy-ts
  *
  * Supports NumPy numeric types:
- * - Floating point: float32, float64
+ * - Floating point: float16, float32, float64
  * - Complex: complex64, complex128
  * - Signed integers: int8, int16, int32, int64
  * - Unsigned integers: uint8, uint16, uint32, uint64
@@ -15,6 +15,7 @@
 export type DType =
   | 'float64'
   | 'float32'
+  | 'float16'
   | 'complex128'
   | 'complex64'
   | 'int64'
@@ -33,6 +34,7 @@ export type DType =
 export type TypedArray =
   | Float64Array
   | Float32Array
+  | Float16Array
   | BigInt64Array
   | Int32Array
   | Int16Array
@@ -41,6 +43,21 @@ export type TypedArray =
   | Uint32Array
   | Uint16Array
   | Uint8Array;
+
+/**
+ * Whether the runtime supports native Float16Array (TC39 proposal, available in modern engines).
+ * When false, float16 dtype uses Float32Array as a fallback backing store.
+ */
+export const hasFloat16: boolean = typeof globalThis.Float16Array !== 'undefined';
+
+/**
+ * Returns the effective dtype for WASM kernel dispatch.
+ * When Float16Array is unavailable, float16 storage is backed by Float32Array,
+ * so WASM kernels should treat it as float32.
+ */
+export function effectiveDType(dtype: DType): DType {
+  return dtype === 'float16' && !hasFloat16 ? 'float32' : dtype;
+}
 
 /**
  * Default dtype (matches NumPy)
@@ -59,6 +76,9 @@ export function getTypedArrayConstructor(dtype: DType): TypedArrayConstructor | 
       return Float64Array;
     case 'float32':
       return Float32Array;
+    case 'float16':
+      // Use native Float16Array when available, otherwise fall back to Float32Array
+      return hasFloat16 ? Float16Array : Float32Array;
     case 'complex128':
       return Float64Array; // Interleaved: [re, im, re, im, ...]
     case 'complex64':
@@ -89,6 +109,7 @@ export function getTypedArrayConstructor(dtype: DType): TypedArrayConstructor | 
 type TypedArrayConstructor =
   | Float64ArrayConstructor
   | Float32ArrayConstructor
+  | Float16ArrayConstructor
   | BigInt64ArrayConstructor
   | Int32ArrayConstructor
   | Int16ArrayConstructor
@@ -115,6 +136,7 @@ export function getDTypeSize(dtype: DType): number {
     case 'int32':
     case 'uint32':
       return 4;
+    case 'float16':
     case 'int16':
     case 'uint16':
       return 2;
@@ -147,7 +169,7 @@ export function isIntegerDType(dtype: DType): boolean {
  * Check if dtype is floating point
  */
 export function isFloatDType(dtype: DType): boolean {
-  return dtype === 'float64' || dtype === 'float32';
+  return dtype === 'float64' || dtype === 'float32' || dtype === 'float16';
 }
 
 /**
@@ -187,6 +209,17 @@ export function throwIfComplex(dtype: DType, functionName: string, reason?: stri
     throw new TypeError(
       `ufunc '${functionName}' not supported for complex dtype '${dtype}'.${reasonStr}`
     );
+  }
+}
+
+/**
+ * Throw a TypeError if the dtype is bool and the operation doesn't support it.
+ * Matches NumPy 2.x behavior where boolean arithmetic (negative, subtract, etc.) is rejected.
+ */
+export function throwIfBool(dtype: DType, functionName: string, reason?: string): void {
+  if (dtype === 'bool') {
+    const reasonStr = reason ? ` ${reason}` : '';
+    throw new TypeError(`ufunc '${functionName}' not supported for boolean dtype.${reasonStr}`);
   }
 }
 
@@ -336,35 +369,39 @@ export function promoteDTypes(dtype1: DType, dtype2: DType): DType {
     // float64 always wins
     if (dtype1 === 'float64' || dtype2 === 'float64') return 'float64';
 
-    // float32 with small integers (8, 16 bit) → float32
-    // float32 with large integers (32, 64 bit) → float64 (precision safety)
-    // This is because float32 has 24-bit mantissa, can't hold all int32 values
-    if (dtype1 === 'float32') {
-      const intDtype = dtype2;
+    // float32 wins over float16
+    if (dtype1 === 'float32' || dtype2 === 'float32') {
+      // float32 with large integers (32, 64 bit) → float64 (precision safety)
+      // This is because float32 has 24-bit mantissa, can't hold all int32 values
+      const otherDtype = dtype1 === 'float32' ? dtype2 : dtype1;
       if (
-        intDtype === 'int32' ||
-        intDtype === 'int64' ||
-        intDtype === 'uint32' ||
-        intDtype === 'uint64'
-      ) {
-        return 'float64';
-      }
-      return 'float32';
-    }
-    if (dtype2 === 'float32') {
-      const intDtype = dtype1;
-      if (
-        intDtype === 'int32' ||
-        intDtype === 'int64' ||
-        intDtype === 'uint32' ||
-        intDtype === 'uint64'
+        otherDtype === 'int32' ||
+        otherDtype === 'int64' ||
+        otherDtype === 'uint32' ||
+        otherDtype === 'uint64'
       ) {
         return 'float64';
       }
       return 'float32';
     }
 
-    // Both are float32
+    // float16 + float16 = float16
+    // float16 with small integers (8 bit) → float16 (float16 has 11-bit mantissa)
+    // float16 with 16-bit+ integers → float32 (precision safety)
+    if (dtype1 === 'float16' || dtype2 === 'float16') {
+      const otherDtype = dtype1 === 'float16' ? dtype2 : dtype1;
+      if (otherDtype === 'float16' || otherDtype === 'int8' || otherDtype === 'uint8') {
+        return 'float16';
+      }
+      // int16, uint16, int32, uint32, int64, uint64 → need at least float32
+      if (otherDtype === 'int16' || otherDtype === 'uint16') {
+        return 'float32';
+      }
+      // int32+ → float64
+      return 'float64';
+    }
+
+    // Both are float32 (unreachable now but kept for safety)
     return 'float32';
   }
 
@@ -453,6 +490,89 @@ export function promoteDTypes(dtype1: DType, dtype2: DType): DType {
   return 'float64';
 }
 
+// ─── Unary / reduction result-dtype rules (NumPy 2.x) ───────────────────────
+
+/**
+ * Result dtype for unary math functions (sin, cos, sqrt, exp, log, etc.).
+ * Maps input dtype to the "minimum float" that can represent it.
+ *
+ * bool/int8/uint8  → float16 (if available, else float32)
+ * int16/uint16     → float32
+ * int32+/uint32+   → float64
+ * float/complex    → same dtype (preserved)
+ */
+export function mathResultDtype(inputDtype: DType): DType {
+  switch (inputDtype) {
+    case 'bool':
+    case 'int8':
+    case 'uint8':
+      return hasFloat16 ? 'float16' : 'float32';
+    case 'int16':
+    case 'uint16':
+      return 'float32';
+    case 'int32':
+    case 'uint32':
+    case 'int64':
+    case 'uint64':
+      return 'float64';
+    default:
+      return inputDtype; // float16/32/64, complex64/128 preserved
+  }
+}
+
+/**
+ * Result dtype for bool inputs in arithmetic ops that promote bool → int8.
+ * Used by: power, mod, floor_divide, remainder, square.
+ */
+export function boolArithmeticDtype(inputDtype: DType): DType {
+  return inputDtype === 'bool' ? 'int8' : inputDtype;
+}
+
+/**
+ * Result dtype for reduction accumulation (sum, prod, cumsum, cumprod).
+ * NumPy accumulates small integers in wider types to prevent overflow.
+ *
+ * bool/int8/int16/int32  → int64
+ * uint8/uint16/uint32    → uint64
+ * int64/uint64           → same
+ * float/complex          → same
+ */
+export function reductionAccumDtype(inputDtype: DType): DType {
+  switch (inputDtype) {
+    case 'bool':
+    case 'int8':
+    case 'int16':
+    case 'int32':
+      return 'int64';
+    case 'uint8':
+    case 'uint16':
+    case 'uint32':
+      return 'uint64';
+    default:
+      return inputDtype;
+  }
+}
+
+/**
+ * Result dtype for FFT functions.
+ * float32 → complex64, everything else → complex128.
+ */
+export function fftResultDtype(inputDtype: DType): DType {
+  if (inputDtype === 'float16' || inputDtype === 'float32' || inputDtype === 'complex64')
+    return 'complex64';
+  return 'complex128';
+}
+
+/**
+ * Result dtype for real-output FFT functions (hfft).
+ * float16/float32/complex64 → float32, everything else → float64.
+ */
+export function fftRealResultDtype(inputDtype: DType): DType {
+  if (inputDtype === 'float16' || inputDtype === 'float32' || inputDtype === 'complex64')
+    return 'float32';
+  return 'float64';
+}
+
 /**
  * Validate dtype string
  */
@@ -460,6 +580,7 @@ export function isValidDType(dtype: string): dtype is DType {
   const validDTypes: DType[] = [
     'float64',
     'float32',
+    'float16',
     'complex128',
     'complex64',
     'int64',
@@ -495,6 +616,10 @@ export function castValue(value: number | bigint | boolean, dtype: DType): numbe
 export function toStdlibDType(dtype: DType): string {
   // Map int64/uint64 to generic (we manage the BigInt arrays ourselves)
   if (dtype === 'int64' || dtype === 'uint64') {
+    return 'generic';
+  }
+  // Map float16 to generic (stdlib doesn't support float16)
+  if (dtype === 'float16') {
     return 'generic';
   }
   // Map complex to generic (we manage complex arrays ourselves)

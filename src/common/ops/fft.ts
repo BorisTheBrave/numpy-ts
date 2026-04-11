@@ -17,7 +17,22 @@
 
 import { ArrayStorage } from '../storage';
 import { Complex } from '../complex';
-import type { DType } from '../dtype';
+import { isComplexDType, throwIfComplex, fftResultDtype, hasFloat16, type DType } from '../dtype';
+import { roll as shapeRoll } from './shape';
+import {
+  wasmFft,
+  wasmIfft,
+  wasmRfft,
+  wasmIrfft,
+  wasmFft2,
+  wasmFftBatch,
+  wasmRfftBatch,
+  wasmIrfftBatch,
+  wasmRfft2,
+  wasmIrfft2,
+  wasmIrfftn3d,
+} from '../wasm/fft';
+import { wasmConfig } from '../wasm/config';
 
 /**
  * Cooley-Tukey FFT algorithm (radix-2)
@@ -257,6 +272,22 @@ export function fft(
   axis: number = -1,
   norm: 'backward' | 'ortho' | 'forward' = 'backward'
 ): ArrayStorage {
+  // WASM fast path: 1D FFT on last axis, no truncation/padding, backward norm
+  if (
+    n === undefined &&
+    (axis === -1 || axis === a.ndim - 1) &&
+    norm === 'backward' &&
+    a.ndim === 1
+  ) {
+    const isAlreadyComplex = isComplexDType(a.dtype);
+    const complexA = isAlreadyComplex ? a : toComplex(a);
+    try {
+      const result = wasmFft(complexA);
+      if (result) return result;
+    } finally {
+      if (!isAlreadyComplex) complexA.dispose();
+    }
+  }
   // Always pass explicit axis for 1D FFT
   return fftnd(a, n !== undefined ? [n] : undefined, [axis], norm, false);
 }
@@ -276,6 +307,22 @@ export function ifft(
   axis: number = -1,
   norm: 'backward' | 'ortho' | 'forward' = 'backward'
 ): ArrayStorage {
+  // WASM fast path: 1D IFFT on last axis, no truncation/padding, backward norm
+  if (
+    n === undefined &&
+    (axis === -1 || axis === a.ndim - 1) &&
+    norm === 'backward' &&
+    a.ndim === 1
+  ) {
+    const isAlreadyComplex = isComplexDType(a.dtype);
+    const complexA = isAlreadyComplex ? a : toComplex(a);
+    try {
+      const result = wasmIfft(complexA);
+      if (result) return result;
+    } finally {
+      if (!isAlreadyComplex) complexA.dispose();
+    }
+  }
   // Always pass explicit axis for 1D IFFT
   return fftnd(a, n !== undefined ? [n] : undefined, [axis], norm, true);
 }
@@ -364,23 +411,24 @@ function fftnd(
 ): ArrayStorage {
   const shape = Array.from(a.shape);
   const ndim = shape.length;
+  const cDtype = fftResultDtype(a.dtype as DType);
 
   // Handle empty arrays
   if (a.size === 0) {
-    return ArrayStorage.zeros(shape, 'complex128');
+    return ArrayStorage.zeros(shape, cDtype);
   }
 
   // Handle 0-D arrays
   if (ndim === 0) {
-    const result = ArrayStorage.zeros([1], 'complex128');
+    const result = ArrayStorage.zeros([1], cDtype);
     const val = a.iget(0);
     const re = val instanceof Complex ? val.re : Number(val);
     const im = val instanceof Complex ? val.im : 0;
-    const data = result.data as Float64Array;
+    const data = result.data as Float64Array | Float32Array;
     data[0] = re;
     data[1] = im;
     // Reshape to scalar
-    return ArrayStorage.fromData(result.data, [], 'complex128');
+    return ArrayStorage.fromData(result.data, [], cDtype);
   }
 
   // Normalize axes
@@ -414,12 +462,36 @@ function fftnd(
 
   // Pad or truncate if needed
   if (s !== undefined) {
+    const prev = result;
     result = padOrTruncate(result, outShape, axesList);
+    if (result !== prev) prev.dispose();
+  }
+
+  // WASM fast path for 2D FFT: single call handles both axes (row FFT + transpose + col FFT)
+  if (axesList.length === 2 && result.ndim === 2 && norm === 'backward' && result.isCContiguous) {
+    const rows = result.shape[axesList[0]!]!;
+    const cols = result.shape[axesList[1]!]!;
+    const isStandardAxes = axesList[0] === 0 && axesList[1] === 1;
+
+    if (
+      isStandardAxes &&
+      rows >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier &&
+      cols >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier
+    ) {
+      const srcData = result.data as Float64Array | Float32Array;
+      const outData = wasmFft2(srcData, rows, cols, inverse);
+      if (outData) {
+        result.dispose();
+        return ArrayStorage.fromData(outData, [rows, cols], cDtype);
+      }
+    }
   }
 
   // Apply FFT along each axis
   for (const axis of axesList) {
+    const prev = result;
     result = fft1dAlongAxis(result, axis, inverse, norm);
+    prev.dispose();
   }
 
   return result;
@@ -433,14 +505,14 @@ function toComplex(a: ArrayStorage): ArrayStorage {
   const dtype = a.dtype as DType;
   const shape = Array.from(a.shape);
   const size = a.size;
+  const outDtype = fftResultDtype(dtype);
 
   if (dtype === 'complex128' || dtype === 'complex64') {
-    // Already complex, just copy
-    const result = ArrayStorage.zeros(shape, 'complex128');
-    const resultData = result.data as Float64Array;
+    // Already complex — promote to target complex dtype
+    const result = ArrayStorage.zeros(shape, outDtype);
+    const resultData = result.data as Float64Array | Float32Array;
     const srcData = a.data as Float64Array | Float32Array;
 
-    // Use optimized copy for complex data (interleaved real/imag)
     for (let i = 0; i < size * 2; i++) {
       resultData[i] = srcData[i]!;
     }
@@ -448,8 +520,8 @@ function toComplex(a: ArrayStorage): ArrayStorage {
   }
 
   // Real array: convert to complex using direct typed array access
-  const result = ArrayStorage.zeros(shape, 'complex128');
-  const resultData = result.data as Float64Array;
+  const result = ArrayStorage.zeros(shape, outDtype);
+  const resultData = result.data as Float64Array | Float32Array;
   const srcData = a.data;
 
   // Direct typed array access based on dtype
@@ -543,9 +615,9 @@ function padAxis(a: ArrayStorage, axis: number, newSize: number): ArrayStorage {
   const oldSize = shape[axis]!;
   shape[axis] = newSize;
 
-  const result = ArrayStorage.zeros(shape, 'complex128');
-  const resultData = result.data as Float64Array;
-  const srcData = a.data as Float64Array;
+  const result = ArrayStorage.zeros(shape, a.dtype);
+  const resultData = result.data as Float64Array | Float32Array;
+  const srcData = a.data as Float64Array | Float32Array;
 
   // Calculate strides for iteration
   const outerSize = shape.slice(0, axis).reduce((a, b) => a * b, 1);
@@ -573,8 +645,8 @@ function truncateAxis(a: ArrayStorage, axis: number, newSize: number): ArrayStor
   const oldSize = shape[axis]!;
   shape[axis] = newSize;
 
-  const result = ArrayStorage.zeros(shape, 'complex128');
-  const resultData = result.data as Float64Array;
+  const result = ArrayStorage.zeros(shape, a.dtype);
+  const resultData = result.data as Float64Array | Float32Array;
   const srcData = a.data as Float64Array;
 
   const outerSize = shape.slice(0, axis).reduce((a, b) => a * b, 1);
@@ -597,6 +669,80 @@ function truncateAxis(a: ArrayStorage, axis: number, newSize: number): ArrayStor
 /**
  * Apply 1D FFT along a specific axis
  */
+const FFT_WASM_THRESHOLD = 32;
+
+/**
+ * WASM batch rfft: processes all last-axis rfft's in a single WASM call.
+ * Input: real array, C-contiguous. Transforms along last axis.
+ * Returns null if WASM can't handle.
+ */
+function wasmBatchRfft(a: ArrayStorage, n: number): ArrayStorage | null {
+  const shape = Array.from(a.shape);
+  const ndim = shape.length;
+  const outLen = Math.floor(n / 2) + 1;
+  const batch = shape.slice(0, ndim - 1).reduce((acc, s) => acc * s, 1);
+  const inStride = n;
+  const outStride = outLen * 2;
+
+  let srcData: Float64Array | Float32Array;
+  if (a.dtype === 'float64') {
+    srcData = a.data as Float64Array;
+  } else if (a.dtype === 'float32') {
+    srcData = a.data as Float32Array;
+  } else if (a.dtype === 'int64' || a.dtype === 'uint64') {
+    const bigData = a.data as BigInt64Array | BigUint64Array;
+    srcData = new Float64Array(a.size);
+    for (let i = 0; i < a.size; i++) srcData[i] = Number(bigData[a.offset + i]!);
+  } else {
+    srcData = Float64Array.from(
+      a.data.subarray(a.offset, a.offset + a.size) as unknown as ArrayLike<number>
+    );
+  }
+
+  const outData = wasmRfftBatch(srcData, n, batch, inStride, outStride);
+  if (!outData) return null;
+
+  const outShape = [...shape];
+  outShape[ndim - 1] = outLen;
+  return ArrayStorage.fromData(outData, outShape, fftResultDtype(a.dtype as DType));
+}
+
+/**
+ * WASM batch irfft: processes all last-axis irfft's in a single WASM call.
+ * Input: complex array, C-contiguous. Transforms along last axis.
+ * Returns null if WASM can't handle.
+ */
+function wasmBatchIrfft(a: ArrayStorage, nOut: number): ArrayStorage | null {
+  const shape = Array.from(a.shape);
+  const ndim = shape.length;
+  const nHalf = shape[ndim - 1]!;
+  const batch = shape.slice(0, ndim - 1).reduce((acc, s) => acc * s, 1);
+  const inStride = nHalf * 2;
+  const outStride = nOut;
+
+  const cplx = toComplex(a);
+  const isC64 = cplx.dtype === 'complex64';
+  const outDtype: DType = isC64 ? 'float32' : 'float64';
+
+  // complex64 WASM-backed data may be Float64Array view — extract to proper Float32Array
+  let srcData: Float64Array | Float32Array;
+  if (isC64 && !(cplx.data instanceof Float32Array)) {
+    const len = cplx.size * 2;
+    srcData = new Float32Array(len);
+    const src = cplx.data;
+    for (let i = 0; i < len; i++) srcData[i] = Number(src[i]!);
+  } else {
+    srcData = cplx.data as Float64Array | Float32Array;
+  }
+
+  const outData = wasmIrfftBatch(srcData, nHalf, nOut, batch, inStride, outStride);
+  if (!outData) return null;
+
+  const outShape = [...shape];
+  outShape[ndim - 1] = nOut;
+  return ArrayStorage.fromData(outData, outShape, outDtype);
+}
+
 function fft1dAlongAxis(
   a: ArrayStorage,
   axis: number,
@@ -608,15 +754,92 @@ function fft1dAlongAxis(
 
   if (n === 0) return a;
 
-  const result = ArrayStorage.zeros(shape, 'complex128');
-  const resultData = result.data as Float64Array;
-  const srcData = a.data as Float64Array;
+  const result = ArrayStorage.zeros(shape, a.dtype);
+  const resultData = result.data as Float64Array | Float32Array;
+  const srcData = a.data as Float64Array | Float32Array;
 
   // Calculate dimensions
   const outerSize = shape.slice(0, axis).reduce((acc, s) => acc * s, 1);
   const innerSize = shape.slice(axis + 1).reduce((acc, s) => acc * s, 1);
 
-  // Temporary arrays for FFT
+  // WASM fast path: when innerSize === 1, rows are contiguous interleaved complex data.
+  // Batch all rows into a single WASM call to avoid per-row copy overhead.
+  if (innerSize === 1 && n >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier) {
+    const totalDataLen = outerSize * n * 2;
+    const outData = wasmFftBatch(srcData, n, outerSize, inverse);
+    if (outData) {
+      resultData.set(outData);
+
+      // Apply normalization adjustments for non-backward modes
+      if (norm === 'ortho') {
+        const scale = inverse ? Math.sqrt(n) : 1 / Math.sqrt(n);
+        for (let i = 0; i < totalDataLen; i++) resultData[i] = resultData[i]! * scale;
+      } else if (norm === 'forward' && !inverse) {
+        const scale = 1 / n;
+        for (let i = 0; i < totalDataLen; i++) resultData[i] = resultData[i]! * scale;
+      } else if (norm === 'forward' && inverse) {
+        // WASM applied 1/n, but forward+inverse wants no scaling → undo it
+        for (let i = 0; i < totalDataLen; i++) resultData[i] = resultData[i]! * n;
+      }
+
+      return result;
+    }
+  }
+
+  // WASM path for non-last axis: gather columns → batch FFT → scatter back.
+  // This avoids the JS FFT for the strided axis.
+  if (innerSize > 1 && n >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier) {
+    const totalRows = outerSize * innerSize;
+    const batchDataLen = totalRows * n * 2;
+
+    // Gather: extract strided columns into contiguous batch buffer
+    const gathered = new Float64Array(batchDataLen);
+    let row = 0;
+    for (let outer = 0; outer < outerSize; outer++) {
+      for (let inner = 0; inner < innerSize; inner++) {
+        const rowOff = row * n * 2;
+        for (let k = 0; k < n; k++) {
+          const srcIdx = ((outer * n + k) * innerSize + inner) * 2;
+          gathered[rowOff + k * 2] = srcData[srcIdx]!;
+          gathered[rowOff + k * 2 + 1] = srcData[srcIdx + 1]!;
+        }
+        row++;
+      }
+    }
+
+    const outData = wasmFftBatch(gathered, n, totalRows, inverse);
+    if (outData) {
+      // Scatter: write back from contiguous batch to strided positions
+      row = 0;
+      for (let outer = 0; outer < outerSize; outer++) {
+        for (let inner = 0; inner < innerSize; inner++) {
+          const rowOff = row * n * 2;
+          for (let k = 0; k < n; k++) {
+            const dstIdx = ((outer * n + k) * innerSize + inner) * 2;
+            resultData[dstIdx] = outData[rowOff + k * 2]!;
+            resultData[dstIdx + 1] = outData[rowOff + k * 2 + 1]!;
+          }
+          row++;
+        }
+      }
+
+      // Apply normalization adjustments for non-backward modes
+      const totalDataLen = outerSize * n * innerSize * 2;
+      if (norm === 'ortho') {
+        const scale = inverse ? Math.sqrt(n) : 1 / Math.sqrt(n);
+        for (let i = 0; i < totalDataLen; i++) resultData[i] = resultData[i]! * scale;
+      } else if (norm === 'forward' && !inverse) {
+        const scale = 1 / n;
+        for (let i = 0; i < totalDataLen; i++) resultData[i] = resultData[i]! * scale;
+      } else if (norm === 'forward' && inverse) {
+        for (let i = 0; i < totalDataLen; i++) resultData[i] = resultData[i]! * n;
+      }
+
+      return result;
+    }
+  }
+
+  // JS fallback for small sizes
   const real = new Float64Array(n);
   const imag = new Float64Array(n);
 
@@ -636,13 +859,11 @@ function fft1dAlongAxis(
       if (norm === 'ortho') {
         const scale = 1 / Math.sqrt(n);
         if (!inverse) {
-          // For forward FFT with ortho, we don't apply 1/n in fftCore, so apply 1/sqrt(n)
           for (let k = 0; k < n; k++) {
             real[k] = real[k]! * scale;
             imag[k] = imag[k]! * scale;
           }
         } else {
-          // For inverse FFT with ortho, fftCore already applied 1/n, so multiply by sqrt(n)
           const adjustScale = Math.sqrt(n);
           for (let k = 0; k < n; k++) {
             real[k] = real[k]! * adjustScale;
@@ -650,7 +871,6 @@ function fft1dAlongAxis(
           }
         }
       } else if (norm === 'forward' && !inverse) {
-        // Forward norm: apply 1/n for forward FFT
         const scale = 1 / n;
         for (let k = 0; k < n; k++) {
           real[k] = real[k]! * scale;
@@ -659,7 +879,6 @@ function fft1dAlongAxis(
       } else if (norm === 'backward' && inverse) {
         // Backward norm (default): fftCore already applies 1/n for inverse, which is correct
       } else if (norm === 'forward' && inverse) {
-        // Forward norm with inverse: no scaling (undo the 1/n from fftCore)
         for (let k = 0; k < n; k++) {
           real[k] = real[k]! * n;
           imag[k] = imag[k]! * n;
@@ -693,6 +912,7 @@ export function rfft(
   axis: number = -1,
   norm: 'backward' | 'ortho' | 'forward' = 'backward'
 ): ArrayStorage {
+  throwIfComplex(a.dtype, 'rfft', 'rfft expects real input.');
   const shape = Array.from(a.shape);
   const ndim = shape.length;
 
@@ -701,14 +921,39 @@ export function rfft(
 
   // Determine input length
   const inputLen = n ?? shape[ax]!;
-
-  // Full FFT
-  const fullResult = fft(a, inputLen, axis, norm);
-
-  // Take only first n//2 + 1 elements along axis
   const outLen = Math.floor(inputLen / 2) + 1;
 
-  return truncateAxis(fullResult, ax, outLen);
+  // WASM fast path: 1D rfft on last axis, no truncation/padding, backward norm
+  if (
+    ndim === 1 &&
+    n === undefined &&
+    norm === 'backward' &&
+    !isComplexDType(a.dtype) &&
+    a.dtype === 'float64'
+  ) {
+    const result = wasmRfft(a, inputLen);
+    if (result) return result;
+  }
+
+  // WASM fast path: batch rfft when last axis is contiguous and input is real/float
+  if (
+    ax === ndim - 1 &&
+    a.isCContiguous &&
+    n === undefined &&
+    norm === 'backward' &&
+    !isComplexDType(a.dtype) &&
+    inputLen >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier &&
+    inputLen % 2 === 0
+  ) {
+    const result = wasmBatchRfft(a, inputLen);
+    if (result) return result;
+  }
+
+  // Fallback: full FFT + truncation
+  const fullResult = fft(a, inputLen, axis, norm);
+  const truncated = truncateAxis(fullResult, ax, outLen);
+  fullResult.dispose();
+  return truncated;
 }
 
 /**
@@ -736,14 +981,35 @@ export function irfft(
   const inputLen = shape[ax]!;
   const outLen = n ?? (inputLen - 1) * 2;
 
+  // WASM fast path: 1D irfft on last axis, backward norm
+  if (ndim === 1 && norm === 'backward' && isComplexDType(a.dtype) && a.dtype === 'complex128') {
+    const result = wasmIrfft(a, outLen);
+    if (result) return result;
+  }
+
+  // WASM fast path: batch irfft when last axis is contiguous
+  if (
+    ax === ndim - 1 &&
+    a.isCContiguous &&
+    norm === 'backward' &&
+    outLen % 2 === 0 &&
+    outLen >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier &&
+    inputLen === Math.floor(outLen / 2) + 1
+  ) {
+    const result = wasmBatchIrfft(a, outLen);
+    if (result) return result;
+  }
+
   // Reconstruct full spectrum using Hermitian symmetry
   // For real signal: X[k] = conj(X[n-k])
   const fullShape = [...shape];
   fullShape[ax] = outLen;
 
-  const full = ArrayStorage.zeros(fullShape, 'complex128');
-  const fullData = full.data as Float64Array;
-  const srcData = toComplex(a).data as Float64Array;
+  const cDtype = fftResultDtype(a.dtype as DType);
+  const full = ArrayStorage.zeros(fullShape, cDtype);
+  const fullData = full.data as Float64Array | Float32Array;
+  const complexA = toComplex(a);
+  const srcData = complexA.data as Float64Array | Float32Array;
 
   const outerSize = shape.slice(0, ax).reduce((acc, s) => acc * s, 1);
   const innerSize = shape.slice(ax + 1).reduce((acc, s) => acc * s, 1);
@@ -770,11 +1036,16 @@ export function irfft(
     }
   }
 
+  complexA.dispose();
+
   // Inverse FFT
   const result = ifft(full, outLen, axis, norm);
+  full.dispose();
 
   // Extract real part
-  return extractReal(result);
+  const realResult = extractReal(result);
+  result.dispose();
+  return realResult;
 }
 
 /**
@@ -786,22 +1057,55 @@ export function rfft2(
   axes: [number, number] = [-2, -1],
   norm: 'backward' | 'ortho' | 'forward' = 'backward'
 ): ArrayStorage {
+  throwIfComplex(a.dtype, 'rfft2', 'rfft2 expects real input.');
   const shape = Array.from(a.shape);
   const ndim = shape.length;
 
-  // Normalize axes
   const ax0 = axes[0] < 0 ? ndim + axes[0] : axes[0];
   const ax1 = axes[1] < 0 ? ndim + axes[1] : axes[1];
 
-  // Apply FFT along first axis
-  let result = fft(a, s ? s[0] : undefined, ax0, norm);
+  // WASM fast path: 2D real input, standard axes, backward norm, no padding
+  if (
+    ndim === 2 &&
+    ax0 === 0 &&
+    ax1 === 1 &&
+    norm === 'backward' &&
+    !s &&
+    a.isCContiguous &&
+    !isComplexDType(a.dtype)
+  ) {
+    const rows = shape[0]!;
+    const cols = shape[1]!;
+    if (
+      rows >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier &&
+      cols >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier
+    ) {
+      const halfCols = Math.floor(cols / 2) + 1;
+      let inputData: Float64Array;
+      if (a.dtype === 'float64') {
+        inputData = (a.data as Float64Array).subarray(a.offset, a.offset + rows * cols);
+      } else if (a.dtype === 'int64' || a.dtype === 'uint64') {
+        const bigData = a.data as BigInt64Array | BigUint64Array;
+        inputData = new Float64Array(rows * cols);
+        for (let i = 0; i < rows * cols; i++) inputData[i] = Number(bigData[a.offset + i]!);
+      } else {
+        inputData = Float64Array.from(
+          a.data.subarray(a.offset, a.offset + rows * cols) as ArrayLike<number>
+        );
+      }
+      const outData = wasmRfft2(inputData, rows, cols);
+      if (outData) {
+        const cDtype = fftResultDtype(a.dtype as DType);
+        // wasmRfft2 returns Float64Array; convert to Float32Array for complex64
+        const typedOut = cDtype === 'complex64' ? Float32Array.from(outData) : outData;
+        return ArrayStorage.fromData(typedOut, [rows, halfCols], cDtype);
+      }
+    }
+  }
 
-  // Apply rFFT along second axis
-  const outShape = Array.from(result.shape);
-  const n1 = s ? s[1] : outShape[ax1]!;
-  result = fft(result, n1, ax1, norm);
-
-  // Truncate last axis to n1//2 + 1
+  // Fallback: use fft2 + truncate
+  const result = fft2(a, s, axes, norm);
+  const n1 = s ? s[1] : shape[ax1]!;
   const outLen = Math.floor(n1 / 2) + 1;
   return truncateAxis(result, ax1, outLen);
 }
@@ -827,10 +1131,43 @@ export function irfft2(
   const outLen1 = s ? s[1] : (inputLen1 - 1) * 2;
   const outLen0 = s ? s[0] : shape[ax0]!;
 
-  // Apply irfft along last axis first
-  let result = irfft(a, outLen1, ax1, norm);
+  // WASM fast path: 2D complex input, standard axes, backward norm
+  if (
+    ndim === 2 &&
+    ax0 === 0 &&
+    ax1 === 1 &&
+    norm === 'backward' &&
+    !s &&
+    a.isCContiguous &&
+    isComplexDType(a.dtype)
+  ) {
+    const rows = shape[0]!;
+    const colsHalf = shape[1]!;
+    if (
+      rows >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier &&
+      outLen1 >= FFT_WASM_THRESHOLD * wasmConfig.thresholdMultiplier
+    ) {
+      const inLen = rows * colsHalf * 2;
+      let inputData: Float64Array | Float32Array;
+      if (a.dtype === 'complex64') {
+        // complex64 WASM-backed data may be Float64Array view — extract to proper Float32Array
+        inputData = new Float32Array(inLen);
+        const src = a.data;
+        const off = a.offset;
+        for (let i = 0; i < inLen; i++) inputData[i] = Number(src[off + i]!);
+      } else {
+        inputData = (a.data as Float64Array).subarray(a.offset, a.offset + inLen);
+      }
+      const outData = wasmIrfft2(inputData, rows, colsHalf, outLen1);
+      if (outData) {
+        const outDtype: DType = a.dtype === 'complex64' ? 'float32' : 'float64';
+        return ArrayStorage.fromData(outData, [rows, outLen1], outDtype);
+      }
+    }
+  }
 
-  // Apply ifft along first axis
+  // Fallback: irfft along last axis, then ifft along first axis
+  let result = irfft(a, outLen1, ax1, norm);
   result = ifft(result, outLen0, ax0, norm);
 
   return extractReal(result);
@@ -845,6 +1182,7 @@ export function rfftn(
   axes?: number[],
   norm: 'backward' | 'ortho' | 'forward' = 'backward'
 ): ArrayStorage {
+  throwIfComplex(a.dtype, 'rfftn', 'rfftn expects real input.');
   const shape = Array.from(a.shape);
   const ndim = shape.length;
 
@@ -860,18 +1198,22 @@ export function rfftn(
     return toComplex(a);
   }
 
-  // Apply FFT along all axes except the last
-  let result: ArrayStorage = a;
+  // Apply rfft along the LAST axis FIRST — while data is still real, this uses
+  // the WASM batch rfft kernel (half the FFT work) and produces smaller output.
+  const lastAx = axesList[axesList.length - 1]!;
+  const lastN = s ? s[axesList.length - 1] : undefined;
+  let result = rfft(a, lastN, lastAx, norm);
+
+  // Apply FFT along remaining axes (on the reduced complex data)
   for (let i = 0; i < axesList.length - 1; i++) {
     const ax = axesList[i]!;
     const n = s ? s[i] : undefined;
+    const prev = result;
     result = fft(result, n, ax, norm);
+    prev.dispose();
   }
 
-  // Apply rfft along the last axis
-  const lastAx = axesList[axesList.length - 1]!;
-  const lastN = s ? s[axesList.length - 1] : undefined;
-  return rfft(result, lastN, lastAx, norm);
+  return result;
 }
 
 /**
@@ -895,7 +1237,10 @@ export function irfftn(
   }
 
   if (axesList.length === 0) {
-    return extractReal(toComplex(a));
+    const cplx = toComplex(a);
+    const realResult = extractReal(cplx);
+    cplx.dispose();
+    return realResult;
   }
 
   // Determine output lengths
@@ -910,16 +1255,44 @@ export function irfftn(
         return shape[ax]!;
       });
 
-  // Apply irfft along the last axis first
+  // WASM fast path: fused 3D irfftn in one WASM call
+  if (
+    ndim === 3 &&
+    axesList.length === 3 &&
+    axesList[0] === 0 &&
+    axesList[1] === 1 &&
+    axesList[2] === 2 &&
+    norm === 'backward' &&
+    s === undefined &&
+    a.isCContiguous &&
+    isComplexDType(a.dtype) &&
+    outLens[2]! % 2 === 0 &&
+    (a.dtype === 'complex128' || a.dtype === 'float64')
+  ) {
+    const d0 = outLens[0]!;
+    const d1 = outLens[1]!;
+    const d2Half = inputLastLen;
+    const d2Out = outLens[2]!;
+    const cplx = toComplex(a);
+    const outData = wasmIrfftn3d(cplx.data as Float64Array, d0, d1, d2Half, d2Out);
+    cplx.dispose();
+    if (outData) return ArrayStorage.fromData(outData, [d0, d1, d2Out], 'float64');
+  }
+
+  // Apply irfft along the last axis first (recovers full spectrum from Hermitian half)
   let result = irfft(a, outLens[axesList.length - 1], lastAx, norm);
 
   // Apply ifft along remaining axes (in reverse order for consistency with NumPy)
   for (let i = axesList.length - 2; i >= 0; i--) {
     const ax = axesList[i]!;
+    const prev = result;
     result = ifft(result, outLens[i], ax, norm);
+    prev.dispose();
   }
 
-  return extractReal(result);
+  const realResult = extractReal(result);
+  result.dispose();
+  return realResult;
 }
 
 /**
@@ -946,13 +1319,25 @@ export function hfft(
   const outLen = n ?? (inputLen - 1) * 2;
 
   // hfft = irfft(conj(a))
-  const conjA = conjugate(toComplex(a));
+  const inputDtype = a.dtype;
+  const complexA = toComplex(a);
+  const conjA = conjugate(complexA);
+  complexA.dispose();
   const result = irfft(conjA, outLen, axis, norm);
+  conjA.dispose();
 
   // Scale by n for correct normalization
-  const resultData = result.data as Float64Array;
+  const resultData = result.data as Float64Array | Float32Array;
   for (let i = 0; i < result.size; i++) {
     resultData[i] = resultData[i]! * outLen;
+  }
+
+  // NumPy: hfft(float16) → float16
+  if (inputDtype === 'float16' && hasFloat16) {
+    const f16 = ArrayStorage.empty(Array.from(result.shape), 'float16');
+    (f16.data as unknown as Float16Array).set(result.data as Float32Array);
+    result.dispose();
+    return f16;
   }
 
   return result;
@@ -973,6 +1358,7 @@ export function ihfft(
   axis: number = -1,
   norm: 'backward' | 'ortho' | 'forward' = 'backward'
 ): ArrayStorage {
+  throwIfComplex(a.dtype, 'ihfft', 'ihfft expects real input.');
   const shape = Array.from(a.shape);
   const ndim = shape.length;
   const ax = axis < 0 ? ndim + axis : axis;
@@ -985,6 +1371,7 @@ export function ihfft(
 
   // Conjugate and scale
   const result = conjugate(rfftResult);
+  rfftResult.dispose();
   const resultData = result.data as Float64Array;
   for (let i = 0; i < result.size * 2; i++) {
     resultData[i] = resultData[i]! / inputLen;
@@ -999,9 +1386,9 @@ export function ihfft(
 function conjugate(a: ArrayStorage): ArrayStorage {
   const shape = Array.from(a.shape);
   const size = a.size;
-  const result = ArrayStorage.zeros(shape, 'complex128');
-  const resultData = result.data as Float64Array;
-  const srcData = a.data as Float64Array;
+  const result = ArrayStorage.zeros(shape, a.dtype);
+  const resultData = result.data as Float64Array | Float32Array;
+  const srcData = a.data as Float64Array | Float32Array;
 
   for (let i = 0; i < size; i++) {
     resultData[i * 2] = srcData[i * 2]!;
@@ -1017,9 +1404,11 @@ function conjugate(a: ArrayStorage): ArrayStorage {
 function extractReal(a: ArrayStorage): ArrayStorage {
   const shape = Array.from(a.shape);
   const size = a.size;
-  const result = ArrayStorage.zeros(shape, 'float64');
-  const resultData = result.data as Float64Array;
-  const srcData = a.data as Float64Array;
+  // complex128 → float64, complex64 → float32
+  const realDtype: DType = a.dtype === 'complex64' ? 'float32' : 'float64';
+  const result = ArrayStorage.zeros(shape, realDtype);
+  const resultData = result.data as Float64Array | Float32Array;
+  const srcData = a.data as Float64Array | Float32Array;
 
   for (let i = 0; i < size; i++) {
     resultData[i] = srcData[i * 2]!;
@@ -1096,10 +1485,14 @@ export function fftshift(a: ArrayStorage, axes?: number | number[]): ArrayStorag
     axesList = axes.map((ax) => (ax < 0 ? ndim + ax : ax));
   }
 
-  // Calculate shift amounts
-  const shifts = shape.map((_, i) => (axesList.includes(i) ? Math.floor(shape[i]! / 2) : 0));
+  // Calculate shift amounts — only for the specified axes
+  const shifts = axesList.map((ax) => Math.floor(shape[ax]! / 2));
 
-  return roll(a, shifts);
+  // For 1D arrays shifting all axes, use flat roll (hits WASM fast path)
+  if (ndim === 1 && axesList.length === 1 && axesList[0] === 0) {
+    return shapeRoll(a, shifts[0]!);
+  }
+  return shapeRoll(a, shifts, axesList);
 }
 
 /**
@@ -1123,66 +1516,12 @@ export function ifftshift(a: ArrayStorage, axes?: number | number[]): ArrayStora
     axesList = axes.map((ax) => (ax < 0 ? ndim + ax : ax));
   }
 
-  // Calculate shift amounts (negative of fftshift)
-  const shifts = shape.map((_, i) => (axesList.includes(i) ? -Math.floor(shape[i]! / 2) : 0));
+  // Calculate shift amounts (negative of fftshift) — only for the specified axes
+  const shifts = axesList.map((ax) => -Math.floor(shape[ax]! / 2));
 
-  return roll(a, shifts);
-}
-
-/**
- * Roll array elements along specified axes.
- */
-function roll(a: ArrayStorage, shifts: number[]): ArrayStorage {
-  const shape = Array.from(a.shape);
-  const dtype = a.dtype as DType;
-  const size = a.size;
-
-  // Create result array with same dtype
-  const result = ArrayStorage.zeros(shape, dtype);
-  const isComplex = dtype === 'complex128' || dtype === 'complex64';
-
-  // Calculate strides for index conversion
-  const strides = new Array(shape.length);
-  strides[shape.length - 1] = 1;
-  for (let i = shape.length - 2; i >= 0; i--) {
-    strides[i] = strides[i + 1]! * shape[i + 1]!;
+  // For 1D arrays shifting all axes, use flat roll (hits WASM fast path)
+  if (ndim === 1 && axesList.length === 1 && axesList[0] === 0) {
+    return shapeRoll(a, shifts[0]!);
   }
-
-  // Copy with shifts
-  for (let flatIdx = 0; flatIdx < size; flatIdx++) {
-    // Convert flat index to multi-dimensional index
-    const srcIndices = new Array(shape.length);
-    let remainder = flatIdx;
-    for (let d = 0; d < shape.length; d++) {
-      srcIndices[d] = Math.floor(remainder / strides[d]!);
-      remainder = remainder % strides[d]!;
-    }
-
-    // Apply shifts with wrapping
-    const dstIndices = srcIndices.map((idx, d) => {
-      let newIdx = idx + shifts[d]!;
-      const dim = shape[d]!;
-      newIdx = ((newIdx % dim) + dim) % dim;
-      return newIdx;
-    });
-
-    // Convert back to flat index
-    let dstFlatIdx = 0;
-    for (let d = 0; d < shape.length; d++) {
-      dstFlatIdx += dstIndices[d]! * strides[d]!;
-    }
-
-    // Copy value(s)
-    if (isComplex) {
-      const srcData = a.data as Float64Array;
-      const dstData = result.data as Float64Array;
-      dstData[dstFlatIdx * 2] = srcData[flatIdx * 2]!;
-      dstData[dstFlatIdx * 2 + 1] = srcData[flatIdx * 2 + 1]!;
-    } else {
-      const val = a.iget(flatIdx);
-      result.iset(dstFlatIdx, val);
-    }
-  }
-
-  return result;
+  return shapeRoll(a, shifts, axesList);
 }

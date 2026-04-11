@@ -416,6 +416,31 @@ describe('Bitwise Operations', () => {
       expect(result.dtype).toBe('uint64');
       expect(result.toArray()[0]).toBe(BigInt(0xff000000000000ffn));
     });
+
+    it('supports int64 bitwise_xor', () => {
+      const a = array([0x0fn, 0xf0n], 'int64');
+      const b = array([0xffn, 0x00n], 'int64');
+      const result = bitwise_xor(a, b);
+      expect(result.dtype).toBe('int64');
+      expect(result.toArray()[0]).toBe(0xf0n);
+      expect(result.toArray()[1]).toBe(0xf0n);
+    });
+
+    it('supports int64 left_shift array-array', () => {
+      const a = array([1n, 2n, 4n], 'int64');
+      const b = array([1n, 2n, 3n], 'int64');
+      const result = left_shift(a, b);
+      expect(result.dtype).toBe('int64');
+      expect(result.toArray()).toEqual([2n, 8n, 32n]);
+    });
+
+    it('supports int64 right_shift array-array', () => {
+      const a = array([16n, 8n, 4n], 'int64');
+      const b = array([1n, 2n, 1n], 'int64');
+      const result = right_shift(a, b);
+      expect(result.dtype).toBe('int64');
+      expect(result.toArray()).toEqual([8n, 2n, 2n]);
+    });
   });
 
   describe('error handling', () => {
@@ -496,8 +521,9 @@ describe('Bitwise Operations', () => {
     it('counts 1-bits in int32 array', () => {
       const a = array([0, 1, -1, 7, 16], 'int32');
       const result = bitwise_count(a);
-      // 0 = 0 bits, 1 = 1 bit, -1 = 32 bits (all 1s), 7 = 3 bits, 16 = 1 bit
-      expect(result.toArray()).toEqual([0, 1, 32, 3, 1]);
+      // NumPy counts bits of abs(value) for signed types
+      // 0 = 0 bits, 1 = 1 bit, abs(-1)=1 = 1 bit, 7 = 3 bits, 16 = 1 bit
+      expect(result.toArray()).toEqual([0, 1, 1, 3, 1]);
     });
 
     it('handles 2D arrays', () => {
@@ -536,10 +562,10 @@ describe('Bitwise Operations', () => {
     });
 
     it('counts 1-bits in negative int64 BigInt', () => {
-      // -1 as int64 should have 64 bits set (all 1s in two's complement)
+      // NumPy counts bits of abs(value) for signed types: abs(-1) = 1 = 1 bit
       const a = array([BigInt(-1)], 'int64');
       const result = bitwise_count(a);
-      expect(result.toArray()).toEqual([64]);
+      expect(result.toArray()).toEqual([1]);
     });
   });
 

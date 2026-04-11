@@ -6,12 +6,16 @@
  */
 
 import { ArrayStorage, computeStrides } from '../storage';
-import { getTypedArrayConstructor, isBigIntDType, isComplexDType, type TypedArray } from '../dtype';
+import {
+  getTypedArrayConstructor,
+  isBigIntDType,
+  isComplexDType,
+  hasFloat16,
+  type TypedArray,
+} from '../dtype';
 import { Complex } from '../complex';
-import { wasmFlip } from '../wasm/flip';
 import { wasmTile2D } from '../wasm/tile';
 import { wasmRoll } from '../wasm/roll';
-import { wasmRot90 } from '../wasm/rot90';
 import { wasmRepeat } from '../wasm/repeat';
 import { parseSlice, normalizeSlice } from '../slicing';
 import { expandEllipsis } from '../internal/indexing';
@@ -20,23 +24,28 @@ import { expandEllipsis } from '../internal/indexing';
  * Slice an array along one or more dimensions
  * Returns a view (no data copy) with adjusted shape, strides, and offset
  */
-export function slice(storage: ArrayStorage, ...sliceStrs: string[]): ArrayStorage {
-  if (sliceStrs.length === 0) return storage;
+export function slice(storage: ArrayStorage, ...slices: (string | number)[]): ArrayStorage {
+  if (slices.length === 0) return storage;
 
-  sliceStrs = expandEllipsis(sliceStrs, storage.ndim);
+  slices = expandEllipsis(slices, storage.ndim);
 
   const newShape: number[] = [];
   const newStrides: number[] = [];
   let newOffset = storage.offset;
 
   let axis = 0;
-  for (let i = 0; i < sliceStrs.length; i++) {
-    const str = sliceStrs[i]!;
-    if (str === 'newaxis') {
+  for (let i = 0; i < slices.length; i++) {
+    const slice = slices[i]!;
+    if (typeof slice === 'number') {
+      const stride = storage.strides[axis]!;
+      axis++;
+      newOffset += slice * stride;
+      continue;
+    } else if (slice === 'newaxis') {
       newShape.push(1);
       newStrides.push(0);
     } else {
-      const parsed = parseSlice(str);
+      const parsed = parseSlice(slice);
       const spec = normalizeSlice(parsed, storage.shape[axis]!);
       const stride = storage.strides[axis]!;
       axis++;
@@ -50,7 +59,14 @@ export function slice(storage: ArrayStorage, ...sliceStrs: string[]): ArrayStora
     }
   }
 
-  return ArrayStorage.fromData(storage.data, newShape, storage.dtype, newStrides, newOffset);
+  return ArrayStorage.fromDataShared(
+    storage.data,
+    newShape,
+    storage.dtype,
+    newStrides,
+    newOffset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -58,23 +74,29 @@ export function slice(storage: ArrayStorage, ...sliceStrs: string[]): ArrayStora
  * Like slice(), but integer-index specs produce a size-1 dimension instead of dropping it.
  * Returns a view (no data copy) with adjusted shape, strides, and offset
  */
-export function sliceKeepDim(storage: ArrayStorage, ...sliceStrs: string[]): ArrayStorage {
-  if (sliceStrs.length === 0) return storage;
+export function sliceKeepDim(storage: ArrayStorage, ...slices: string[]): ArrayStorage {
+  if (slices.length === 0) return storage;
 
-  sliceStrs = expandEllipsis(sliceStrs, storage.ndim);
+  slices = expandEllipsis(slices, storage.ndim);
 
   const newShape: number[] = [];
   const newStrides: number[] = [];
   let newOffset = storage.offset;
 
   let axis = 0;
-  for (let i = 0; i < sliceStrs.length; i++) {
-    const str = sliceStrs[i]!;
-    if (str === 'newaxis') {
+  for (let i = 0; i < slices.length; i++) {
+    const slice = slices[i]!;
+    if (typeof slice === 'number') {
+      const stride = storage.strides[axis]!;
+      axis++;
+      newOffset += slice * stride;
+      newShape.push(1);
+      newStrides.push(stride);
+    } else if (slice === 'newaxis') {
       newShape.push(1);
       newStrides.push(0);
     } else {
-      const parsed = parseSlice(str);
+      const parsed = parseSlice(slice);
       const spec = normalizeSlice(parsed, storage.shape[axis]!);
       const stride = storage.strides[axis]!;
       axis++;
@@ -89,7 +111,14 @@ export function sliceKeepDim(storage: ArrayStorage, ...sliceStrs: string[]): Arr
     }
   }
 
-  return ArrayStorage.fromData(storage.data, newShape, storage.dtype, newStrides, newOffset);
+  return ArrayStorage.fromDataShared(
+    storage.data,
+    newShape,
+    storage.dtype,
+    newStrides,
+    newOffset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -131,14 +160,39 @@ export function reshape(storage: ArrayStorage, newShape: number[]): ArrayStorage
   // Fast path: if array is C-contiguous, create a view (no copy)
   if (storage.isCContiguous) {
     const data = storage.data;
-    return ArrayStorage.fromData(data, finalShape, dtype, computeStrides(finalShape), 0);
+    return ArrayStorage.fromDataShared(
+      data,
+      finalShape,
+      dtype,
+      computeStrides(finalShape),
+      0,
+      storage.wasmRegion
+    );
   }
 
-  // Slow path: array is not contiguous, must copy data first
-  // Create contiguous copy, then reshape
-  const contiguousCopy = storage.copy(); // copy() creates C-contiguous array
-  const data = contiguousCopy.data;
-  return ArrayStorage.fromData(data, finalShape, dtype, computeStrides(finalShape), 0);
+  // Slow path: array is not contiguous, must copy data into new shape
+  const isComplex = isComplexDType(dtype);
+  const result = ArrayStorage.empty(finalShape, dtype);
+  const resultData = result.data;
+  const isBigInt = isBigIntDType(dtype);
+  if (isComplex) {
+    for (let i = 0; i < size; i++) {
+      const value = storage.iget(i) as Complex;
+      (resultData as Float64Array | Float32Array)[i * 2] = value.re;
+      (resultData as Float64Array | Float32Array)[i * 2 + 1] = value.im;
+    }
+  } else if (isBigInt) {
+    for (let i = 0; i < size; i++) {
+      (resultData as BigInt64Array | BigUint64Array)[i] = storage.iget(i) as bigint;
+    }
+  } else {
+    for (let i = 0; i < size; i++) {
+      (resultData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = storage.iget(
+        i
+      ) as number;
+    }
+  }
+  return result;
 }
 
 /**
@@ -162,13 +216,17 @@ export function flatten(storage: ArrayStorage): ArrayStorage {
   if (storage.isCContiguous) {
     const data = storage.data;
     const physicalOffset = isComplex ? storage.offset * 2 : storage.offset;
-    const newData = data.slice(physicalOffset, physicalOffset + physicalSize);
-    return ArrayStorage.fromData(newData as TypedArray, [size], dtype, [1], 0);
+    const result = ArrayStorage.empty([size], dtype);
+    (result.data as unknown as { set(src: ArrayLike<number>, offset?: number): void }).set(
+      data.subarray(physicalOffset, physicalOffset + physicalSize) as unknown as ArrayLike<number>
+    );
+    return result;
   }
 
   // Slow path: non-contiguous array, copy using iget (flat index)
   // This is much faster than recursive get(...indices) calls
-  const newData = new Constructor(physicalSize);
+  const result = ArrayStorage.empty([size], dtype);
+  const newData = result.data;
   const isBigInt = isBigIntDType(dtype);
 
   if (isComplex) {
@@ -188,7 +246,7 @@ export function flatten(storage: ArrayStorage): ArrayStorage {
     }
   }
 
-  return ArrayStorage.fromData(newData, [size], dtype, [1], 0);
+  return result;
 }
 
 /**
@@ -202,7 +260,7 @@ export function ravel(storage: ArrayStorage): ArrayStorage {
   // Fast path: if array is C-contiguous, create a view (no copy needed)
   if (storage.isCContiguous) {
     const data = storage.data;
-    return ArrayStorage.fromData(data, [size], dtype, [1], 0);
+    return ArrayStorage.fromDataShared(data, [size], dtype, [1], 0, storage.wasmRegion);
   }
 
   // Slow path: array is not contiguous, must copy like flatten()
@@ -253,7 +311,14 @@ export function transpose(storage: ArrayStorage, axes?: number[]): ArrayStorage 
   const newStrides = permutation.map((i) => oldStrides[i]!);
 
   // Create transposed view
-  return ArrayStorage.fromData(data, newShape, dtype, newStrides, storage.offset);
+  return ArrayStorage.fromDataShared(
+    data,
+    newShape,
+    dtype,
+    newStrides,
+    storage.offset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -279,7 +344,14 @@ export function squeeze(storage: ArrayStorage, axis?: number): ArrayStorage {
       }
     }
 
-    return ArrayStorage.fromData(data, newShape, dtype, newStrides, storage.offset);
+    return ArrayStorage.fromDataShared(
+      data,
+      newShape,
+      dtype,
+      newStrides,
+      storage.offset,
+      storage.wasmRegion
+    );
   } else {
     // Normalize axis
     const normalizedAxis = axis < 0 ? ndim + axis : axis;
@@ -306,7 +378,14 @@ export function squeeze(storage: ArrayStorage, axis?: number): ArrayStorage {
       }
     }
 
-    return ArrayStorage.fromData(data, newShape, dtype, newStrides, storage.offset);
+    return ArrayStorage.fromDataShared(
+      data,
+      newShape,
+      dtype,
+      newStrides,
+      storage.offset,
+      storage.wasmRegion
+    );
   }
 }
 
@@ -343,7 +422,14 @@ export function expandDims(storage: ArrayStorage, axis: number): ArrayStorage {
     normalizedAxis < ndim ? strides[normalizedAxis]! * (shape[normalizedAxis] || 1) : 1;
   newStrides.splice(normalizedAxis, 0, insertedStride);
 
-  return ArrayStorage.fromData(data, newShape, dtype, newStrides, storage.offset);
+  return ArrayStorage.fromDataShared(
+    data,
+    newShape,
+    dtype,
+    newStrides,
+    storage.offset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -370,12 +456,13 @@ export function swapaxes(storage: ArrayStorage, axis1: number, axis2: number): A
 
   // If same axis, return a view without change
   if (normalizedAxis1 === normalizedAxis2) {
-    return ArrayStorage.fromData(
+    return ArrayStorage.fromDataShared(
       data,
       Array.from(shape),
       dtype,
       Array.from(strides),
-      storage.offset
+      storage.offset,
+      storage.wasmRegion
     );
   }
 
@@ -392,7 +479,14 @@ export function swapaxes(storage: ArrayStorage, axis1: number, axis2: number): A
     newStrides[normalizedAxis1]!,
   ];
 
-  return ArrayStorage.fromData(data, newShape, dtype, newStrides, storage.offset);
+  return ArrayStorage.fromDataShared(
+    data,
+    newShape,
+    dtype,
+    newStrides,
+    storage.offset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -502,13 +596,9 @@ export function concatenate(storages: ArrayStorage[], axis: number = 0): ArraySt
   }
   outputShape[normalizedAxis] = totalAlongAxis;
 
-  // Create output array
-  const outputSize = outputShape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot concatenate arrays with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
+  // Create output array directly in WASM memory
+  const result = ArrayStorage.empty(outputShape, dtype);
+  const outputData = result.data;
   const outputStrides = computeStrides(outputShape);
 
   // Copy data from each input array
@@ -519,7 +609,7 @@ export function concatenate(storages: ArrayStorage[], axis: number = 0): ArraySt
     offset += axisSize;
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return result;
 }
 
 /**
@@ -538,15 +628,18 @@ function copyToOutput(
   const ndim = sourceShape.length;
   const sourceSize = source.size;
   const isBigInt = dtype === 'int64' || dtype === 'uint64';
+  const isComplex = dtype === 'complex128' || dtype === 'complex64';
+  // Complex arrays: each logical element = 2 physical entries (re, im)
+  const elemScale = isComplex ? 2 : 1;
 
   // Fast path: if concatenating along axis 0 and both are C-contiguous,
   // we can do bulk copy
   if (axis === 0 && source.isCContiguous && ndim > 0) {
-    // Calculate the starting position in output array
-    const outputOffset = axisOffset * outputStrides[0]!;
+    // Calculate the starting position in output array (physical)
+    const outputOffset = axisOffset * outputStrides[0]! * elemScale;
     const sourceData = source.data;
-    const start = source.offset;
-    const end = start + sourceSize;
+    const start = source.offset * elemScale;
+    const end = start + sourceSize * elemScale;
 
     // Bulk copy the entire source array
     // @ts-expect-error - TypedArray.set() works with any typed array subarray
@@ -560,13 +653,39 @@ function copyToOutput(
     const cols = sourceShape[1]!;
     const outputCols = _outputShape[1]!;
     const sourceData = source.data;
-    const sourceStart = source.offset;
+    const sourceStart = source.offset * elemScale;
 
     for (let row = 0; row < rows; row++) {
-      const sourceRowStart = sourceStart + row * cols;
-      const outputRowStart = row * outputCols + axisOffset;
-      // @ts-expect-error - TypedArray.set() works with any typed array subarray
-      outputData.set(sourceData.subarray(sourceRowStart, sourceRowStart + cols), outputRowStart);
+      const sourceRowStart = sourceStart + row * cols * elemScale;
+      const outputRowStart = (row * outputCols + axisOffset) * elemScale;
+      (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>).set(
+        sourceData.subarray(sourceRowStart, sourceRowStart + cols * elemScale) as Float64Array,
+        outputRowStart
+      );
+    }
+    return;
+  }
+
+  // Float16Array optimization: bulk-convert for faster per-element access
+  if (dtype === 'float16' && hasFloat16 && source.isCContiguous) {
+    const f32Src = new Float32Array(
+      (source.data as Float16Array).subarray(source.offset, source.offset + sourceSize)
+    );
+    const indices = new Array(ndim).fill(0);
+    const baseOutputOffset = axisOffset * outputStrides[axis]!;
+
+    for (let i = 0; i < sourceSize; i++) {
+      let outputIdx = baseOutputOffset;
+      for (let d = 0; d < ndim; d++) {
+        outputIdx += indices[d]! * outputStrides[d]!;
+      }
+      (outputData as Float16Array)[outputIdx] = f32Src[i]!;
+
+      for (let d = ndim - 1; d >= 0; d--) {
+        indices[d]++;
+        if (indices[d]! < sourceShape[d]!) break;
+        indices[d] = 0;
+      }
     }
     return;
   }
@@ -587,7 +706,11 @@ function copyToOutput(
     }
 
     // Write to output
-    if (isBigInt) {
+    if (isComplex) {
+      const c = value as { re: number; im: number };
+      (outputData as Float64Array)[outputIdx * 2] = c.re;
+      (outputData as Float64Array)[outputIdx * 2 + 1] = c.im;
+    } else if (isBigInt) {
       (outputData as BigInt64Array | BigUint64Array)[outputIdx] = value as bigint;
     } else {
       (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[outputIdx] =
@@ -638,7 +761,9 @@ export function stack(storages: ArrayStorage[], axis: number = 0): ArrayStorage 
 
   // Expand dims on each array, then concatenate
   const expanded = storages.map((s) => expandDims(s, normalizedAxis));
-  return concatenate(expanded, normalizedAxis);
+  const result = concatenate(expanded, normalizedAxis);
+  for (const e of expanded) e.dispose();
+  return result;
 }
 
 /**
@@ -901,11 +1026,8 @@ export function tile(storage: ArrayStorage, reps: number | number[]): ArrayStora
   const outputShape = paddedShape.map((s, i) => s * paddedReps[i]!);
   const outputSize = outputShape.reduce((a, b) => a * b, 1);
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot tile array with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
+  const result = ArrayStorage.empty(outputShape, dtype);
+  const outputData = result.data;
   const outputStrides = computeStrides(outputShape);
 
   // If we need to expand dimensions of input, reshape it
@@ -916,6 +1038,37 @@ export function tile(storage: ArrayStorage, reps: number | number[]): ArrayStora
 
   const isBigInt = dtype === 'int64' || dtype === 'uint64';
   const expandedStrides = expandedStorage.strides;
+
+  // Float16Array optimization: bulk-convert to Float32Array for faster per-element access
+  if (dtype === 'float16' && hasFloat16 && expandedStorage.isCContiguous) {
+    const srcSize = expandedStorage.size;
+    const f32Src = new Float32Array(
+      (expandedStorage.data as Float16Array).subarray(
+        expandedStorage.offset,
+        expandedStorage.offset + srcSize
+      )
+    );
+    const f32Out = new Float32Array(outputSize);
+    const outputIndices = new Array(maxDim).fill(0);
+
+    for (let i = 0; i < outputSize; i++) {
+      let sourceFlatIdx = 0;
+      for (let d = 0; d < maxDim; d++) {
+        const sourceIdx = outputIndices[d]! % paddedShape[d]!;
+        sourceFlatIdx += sourceIdx * expandedStrides[d]!;
+      }
+      f32Out[i] = f32Src[sourceFlatIdx]!;
+
+      for (let d = maxDim - 1; d >= 0; d--) {
+        outputIndices[d]++;
+        if (outputIndices[d]! < outputShape[d]!) break;
+        outputIndices[d] = 0;
+      }
+    }
+
+    (outputData as Float16Array).set(f32Out);
+    return result;
+  }
 
   // Fill output by iterating through all output positions
   const outputIndices = new Array(maxDim).fill(0);
@@ -954,7 +1107,7 @@ export function tile(storage: ArrayStorage, reps: number | number[]): ArrayStora
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return result;
 }
 
 /**
@@ -988,11 +1141,26 @@ export function repeat(
     }
 
     const outputSize = repeatsArr.reduce((a, b) => a + b, 0);
-    const Constructor = getTypedArrayConstructor(dtype);
-    if (!Constructor) {
-      throw new Error(`Cannot repeat array with dtype ${dtype}`);
+    const flatResult = ArrayStorage.empty([outputSize], dtype);
+    const outputData = flatResult.data;
+
+    // Float16Array optimization: bulk-convert for faster per-element access
+    if (dtype === 'float16' && hasFloat16 && storage.isCContiguous) {
+      const f32Src = new Float32Array(
+        (storage.data as Float16Array).subarray(storage.offset, storage.offset + flatSize)
+      );
+      const f32Out = new Float32Array(outputSize);
+      let outIdx = 0;
+      for (let i = 0; i < flatSize; i++) {
+        const value = f32Src[i]!;
+        const rep = repeatsArr[i]!;
+        for (let r = 0; r < rep; r++) {
+          f32Out[outIdx++] = value;
+        }
+      }
+      (outputData as Float16Array).set(f32Out);
+      return flatResult;
     }
-    const outputData = new Constructor(outputSize);
 
     let outIdx = 0;
     for (let i = 0; i < flatSize; i++) {
@@ -1008,7 +1176,7 @@ export function repeat(
       }
     }
 
-    return ArrayStorage.fromData(outputData, [outputSize], dtype);
+    return flatResult;
   }
 
   // Repeat along specified axis
@@ -1030,12 +1198,9 @@ export function repeat(
   const outputShape = Array.from(shape);
   outputShape[normalizedAxis] = repeatsArr.reduce((a, b) => a + b, 0);
 
+  const axisResult = ArrayStorage.empty(outputShape, dtype);
+  const outputData = axisResult.data;
   const outputSize = outputShape.reduce((a, b) => a * b, 1);
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot repeat array with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(outputSize);
   const outputStrides = computeStrides(outputShape);
 
   // Iterate through source and write repeated values
@@ -1046,6 +1211,42 @@ export function repeat(
   const axisPositions: number[] = [0];
   for (let i = 0; i < axisSize; i++) {
     axisPositions.push(axisPositions[i]! + repeatsArr[i]!);
+  }
+
+  // Float16Array optimization: bulk-convert for faster per-element access
+  if (dtype === 'float16' && hasFloat16 && storage.isCContiguous) {
+    const f32Src = new Float32Array(
+      (storage.data as Float16Array).subarray(storage.offset, storage.offset + size)
+    );
+    const f32Out = new Float32Array(outputSize);
+
+    for (let i = 0; i < size; i++) {
+      const value = f32Src[i]!;
+      const axisIdx = sourceIndices[normalizedAxis]!;
+      const rep = repeatsArr[axisIdx]!;
+
+      let baseOutIdx = 0;
+      for (let d = 0; d < ndim; d++) {
+        if (d !== normalizedAxis) {
+          baseOutIdx += sourceIndices[d]! * outputStrides[d]!;
+        }
+      }
+
+      const axisStride = outputStrides[normalizedAxis]!;
+      const axisStart = axisPositions[axisIdx]!;
+      for (let r = 0; r < rep; r++) {
+        f32Out[baseOutIdx + (axisStart + r) * axisStride] = value;
+      }
+
+      for (let d = ndim - 1; d >= 0; d--) {
+        sourceIndices[d]++;
+        if (sourceIndices[d]! < shape[d]!) break;
+        sourceIndices[d] = 0;
+      }
+    }
+
+    (outputData as Float16Array).set(f32Out);
+    return axisResult;
   }
 
   for (let i = 0; i < size; i++) {
@@ -1086,7 +1287,7 @@ export function repeat(
     }
   }
 
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return axisResult;
 }
 
 /**
@@ -1096,7 +1297,7 @@ export function flip(storage: ArrayStorage, axis?: number | number[]): ArrayStor
   const shape = storage.shape;
   const ndim = shape.length;
   const dtype = storage.dtype;
-  const size = storage.size;
+  // const size = storage.size;
 
   // Determine which axes to flip
   let axesToFlip: Set<number>;
@@ -1121,140 +1322,24 @@ export function flip(storage: ArrayStorage, axis?: number | number[]): ArrayStor
     );
   }
 
-  // Create output array
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot flip array with dtype ${dtype}`);
-  }
-  const isBigInt = isBigIntDType(dtype);
-
-  // WASM fast path: full reversal when flipping all axes on contiguous array
-  // For C-contiguous, flipping all axes is equivalent to reversing the flat buffer.
-  // Also covers 1D flip and 2D flip-both-axes.
-  if (axesToFlip.size === ndim && storage.isCContiguous && !isComplexDType(dtype)) {
-    const wasm = wasmFlip(storage);
-    if (wasm) return wasm;
+  // Return a strided view — O(1), no data copied.
+  // Flipping axis i: negate its stride and shift the offset so element 0
+  // maps to the last element along that axis in the source.
+  const strides = Array.from(storage.strides);
+  let newOffset = storage.offset;
+  for (const ax of axesToFlip) {
+    newOffset += (shape[ax]! - 1) * strides[ax]!;
+    strides[ax] = -strides[ax]!;
   }
 
-  const outputData = new Constructor(size);
-
-  // Fast path for 1D arrays
-  if (ndim === 1 && storage.isCContiguous) {
-    const sourceData = storage.data;
-    const start = storage.offset;
-    for (let i = 0; i < size; i++) {
-      if (isBigInt) {
-        (outputData as BigInt64Array | BigUint64Array)[i] = sourceData[
-          start + size - 1 - i
-        ] as bigint;
-      } else {
-        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = sourceData[
-          start + size - 1 - i
-        ] as number;
-      }
-    }
-    return ArrayStorage.fromData(outputData, [...shape], dtype);
-  }
-
-  // Fast path for 2D arrays
-  if (ndim === 2 && storage.isCContiguous) {
-    const rows = shape[0]!;
-    const cols = shape[1]!;
-    const sourceData = storage.data;
-    const start = storage.offset;
-
-    // Flipping both axes - reverse entire array
-    if (axesToFlip.size === 2) {
-      for (let i = 0; i < size; i++) {
-        if (isBigInt) {
-          (outputData as BigInt64Array | BigUint64Array)[i] = sourceData[
-            start + size - 1 - i
-          ] as bigint;
-        } else {
-          (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = sourceData[
-            start + size - 1 - i
-          ] as number;
-        }
-      }
-      return ArrayStorage.fromData(outputData, [...shape], dtype);
-    }
-
-    if (axesToFlip.size === 1) {
-      if (axesToFlip.has(0)) {
-        // Flip rows: copy rows in reverse order
-        for (let r = 0; r < rows; r++) {
-          const sourceRowStart = start + (rows - 1 - r) * cols;
-          const outputRowStart = r * cols;
-          for (let c = 0; c < cols; c++) {
-            if (isBigInt) {
-              (outputData as BigInt64Array | BigUint64Array)[outputRowStart + c] = sourceData[
-                sourceRowStart + c
-              ] as bigint;
-            } else {
-              (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[
-                outputRowStart + c
-              ] = sourceData[sourceRowStart + c] as number;
-            }
-          }
-        }
-        return ArrayStorage.fromData(outputData, [...shape], dtype);
-      } else if (axesToFlip.has(1)) {
-        // Flip columns: reverse each row
-        for (let r = 0; r < rows; r++) {
-          const sourceRowStart = start + r * cols;
-          const outputRowStart = r * cols;
-          for (let c = 0; c < cols; c++) {
-            if (isBigInt) {
-              (outputData as BigInt64Array | BigUint64Array)[outputRowStart + c] = sourceData[
-                sourceRowStart + cols - 1 - c
-              ] as bigint;
-            } else {
-              (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[
-                outputRowStart + c
-              ] = sourceData[sourceRowStart + cols - 1 - c] as number;
-            }
-          }
-        }
-        return ArrayStorage.fromData(outputData, [...shape], dtype);
-      }
-    }
-  }
-
-  // General path: element-by-element copy
-  const sourceIndices = new Array(ndim);
-  const outputIndices = new Array(ndim).fill(0);
-
-  for (let i = 0; i < size; i++) {
-    // Compute source indices by flipping the specified axes
-    for (let d = 0; d < ndim; d++) {
-      sourceIndices[d] = axesToFlip.has(d) ? shape[d]! - 1 - outputIndices[d]! : outputIndices[d];
-    }
-
-    // Get value from source
-    let sourceOffset = storage.offset;
-    for (let d = 0; d < ndim; d++) {
-      sourceOffset += sourceIndices[d]! * storage.strides[d]!;
-    }
-    const value = storage.data[sourceOffset];
-
-    // Write to output
-    if (isBigInt) {
-      (outputData as BigInt64Array | BigUint64Array)[i] = value as bigint;
-    } else {
-      (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = value as number;
-    }
-
-    // Increment output indices
-    for (let d = ndim - 1; d >= 0; d--) {
-      outputIndices[d]++;
-      if (outputIndices[d]! < shape[d]!) {
-        break;
-      }
-      outputIndices[d] = 0;
-    }
-  }
-
-  return ArrayStorage.fromData(outputData, [...shape], dtype);
+  return ArrayStorage.fromDataShared(
+    storage.data,
+    [...shape],
+    dtype,
+    strides,
+    newOffset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -1292,183 +1377,57 @@ export function rot90(
     return storage.copy();
   }
 
-  // WASM fast path for 2D rot90 with default axes
-  if (ndim === 2 && axis0 === 0 && axis1 === 1 && storage.isCContiguous) {
-    if (k === 1) {
-      const wasm = wasmRot90(storage);
-      if (wasm) return wasm;
-    } else if (k === 2) {
-      // 180° rotation = full reversal
-      const wasm = wasmFlip(storage);
-      if (wasm) return wasm;
-    }
+  // Return a strided view — O(1), no data copied, works for any ndim and any k.
+  //
+  // Rotating axes (axis0, axis1) by k steps CCW is equivalent to transforming
+  // the strides and offset of the view:
+  //
+  //   k=1: new_strides[axis0] = -s1, new_strides[axis1] = s0
+  //        new_offset += (dim1-1)*s1    (dim1 = shape[axis1])
+  //        swap shape[axis0] <-> shape[axis1]
+  //
+  //   k=2: new_strides[axis0] = -s0, new_strides[axis1] = -s1
+  //        new_offset += (dim0-1)*s0 + (dim1-1)*s1
+  //        shape unchanged
+  //
+  //   k=3: new_strides[axis0] = s1, new_strides[axis1] = -s0
+  //        new_offset += (dim0-1)*s0    (dim0 = shape[axis0])
+  //        swap shape[axis0] <-> shape[axis1]
+  const strides = Array.from(storage.strides);
+  const newShape = [...shape];
+  const s0 = strides[axis0]!;
+  const s1 = strides[axis1]!;
+  const dim0 = shape[axis0]!;
+  const dim1 = shape[axis1]!;
+  let newOffset = storage.offset;
+
+  if (k === 1) {
+    strides[axis0] = -s1;
+    strides[axis1] = s0;
+    newOffset += (dim1 - 1) * s1;
+    newShape[axis0] = dim1;
+    newShape[axis1] = dim0;
+  } else if (k === 2) {
+    strides[axis0] = -s0;
+    strides[axis1] = -s1;
+    newOffset += (dim0 - 1) * s0 + (dim1 - 1) * s1;
+  } else {
+    // k === 3
+    strides[axis0] = s1;
+    strides[axis1] = -s0;
+    newOffset += (dim0 - 1) * s0;
+    newShape[axis0] = dim1;
+    newShape[axis1] = dim0;
   }
 
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot rotate array with dtype ${dtype}`);
-  }
-
-  const outputShape = [...shape];
-  if (k === 1 || k === 3) {
-    // Swap dimensions for axis0 and axis1
-    [outputShape[axis0], outputShape[axis1]] = [outputShape[axis1]!, outputShape[axis0]!];
-  }
-
-  const outputSize = outputShape.reduce((a, b) => a * b, 1);
-  const outputData = new Constructor(outputSize);
-  const isBigInt = isBigIntDType(dtype);
-  const srcData = storage.data;
-
-  // Optimized 2D case (most common)
-  if (ndim === 2 && axis0 === 0 && axis1 === 1) {
-    const rows = shape[0]!;
-    const cols = shape[1]!;
-
-    if (k === 1) {
-      // 90 degrees CCW: dst[outRow, outCol] = src[outCol, cols - 1 - outRow]
-      // output shape: [cols, rows]
-      const outRows = cols;
-      const outCols = rows;
-      if (isBigInt) {
-        const src = srcData as BigInt64Array | BigUint64Array;
-        const dst = outputData as BigInt64Array | BigUint64Array;
-        for (let outRow = 0; outRow < outRows; outRow++) {
-          const dstRowOffset = outRow * outCols;
-          const srcCol = cols - 1 - outRow;
-          for (let outCol = 0; outCol < outCols; outCol++) {
-            dst[dstRowOffset + outCol] = src[outCol * cols + srcCol]!;
-          }
-        }
-      } else {
-        const src = srcData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-        const dst = outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-        for (let outRow = 0; outRow < outRows; outRow++) {
-          const dstRowOffset = outRow * outCols;
-          const srcCol = cols - 1 - outRow;
-          for (let outCol = 0; outCol < outCols; outCol++) {
-            dst[dstRowOffset + outCol] = src[outCol * cols + srcCol]!;
-          }
-        }
-      }
-    } else if (k === 2) {
-      // 180 degrees: dst[outRow, outCol] = src[rows - 1 - outRow, cols - 1 - outCol]
-      // output shape: [rows, cols]
-      if (isBigInt) {
-        const src = srcData as BigInt64Array | BigUint64Array;
-        const dst = outputData as BigInt64Array | BigUint64Array;
-        for (let outRow = 0; outRow < rows; outRow++) {
-          const dstRowOffset = outRow * cols;
-          const srcRowOffset = (rows - 1 - outRow) * cols;
-          for (let outCol = 0; outCol < cols; outCol++) {
-            dst[dstRowOffset + outCol] = src[srcRowOffset + (cols - 1 - outCol)]!;
-          }
-        }
-      } else {
-        const src = srcData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-        const dst = outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-        for (let outRow = 0; outRow < rows; outRow++) {
-          const dstRowOffset = outRow * cols;
-          const srcRowOffset = (rows - 1 - outRow) * cols;
-          for (let outCol = 0; outCol < cols; outCol++) {
-            dst[dstRowOffset + outCol] = src[srcRowOffset + (cols - 1 - outCol)]!;
-          }
-        }
-      }
-    } else {
-      // k === 3, 270 degrees CCW (or 90 CW): dst[outRow, outCol] = src[rows - 1 - outCol, outRow]
-      // output shape: [cols, rows]
-      const outRows = cols;
-      const outCols = rows;
-      if (isBigInt) {
-        const src = srcData as BigInt64Array | BigUint64Array;
-        const dst = outputData as BigInt64Array | BigUint64Array;
-        for (let outRow = 0; outRow < outRows; outRow++) {
-          const dstRowOffset = outRow * outCols;
-          for (let outCol = 0; outCol < outCols; outCol++) {
-            dst[dstRowOffset + outCol] = src[(rows - 1 - outCol) * cols + outRow]!;
-          }
-        }
-      } else {
-        const src = srcData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-        const dst = outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-        for (let outRow = 0; outRow < outRows; outRow++) {
-          const dstRowOffset = outRow * outCols;
-          for (let outCol = 0; outCol < outCols; outCol++) {
-            dst[dstRowOffset + outCol] = src[(rows - 1 - outCol) * cols + outRow]!;
-          }
-        }
-      }
-    }
-
-    return ArrayStorage.fromData(outputData, outputShape, dtype);
-  }
-
-  // General N-D case (fallback)
-  const outputStrides = computeStrides(outputShape);
-  const inputStrides = computeStrides(shape);
-  const indices = new Array(ndim).fill(0);
-  const sourceIndices = new Array(ndim);
-
-  for (let i = 0; i < storage.size; i++) {
-    // Transform indices based on k
-    for (let d = 0; d < ndim; d++) {
-      sourceIndices[d] = indices[d];
-    }
-
-    let outIdx0, outIdx1;
-    if (k === 1) {
-      outIdx0 = shape[axis1]! - 1 - indices[axis1]!;
-      outIdx1 = indices[axis0];
-    } else if (k === 2) {
-      outIdx0 = shape[axis0]! - 1 - indices[axis0]!;
-      outIdx1 = shape[axis1]! - 1 - indices[axis1]!;
-      sourceIndices[axis0] = outIdx0;
-      sourceIndices[axis1] = outIdx1;
-    } else {
-      outIdx0 = indices[axis1];
-      outIdx1 = shape[axis0]! - 1 - indices[axis0]!;
-    }
-
-    if (k !== 2) {
-      sourceIndices[axis0] = outIdx0;
-      sourceIndices[axis1] = outIdx1;
-    }
-
-    // Compute output offset
-    let outputOffset = 0;
-    for (let d = 0; d < ndim; d++) {
-      outputOffset += sourceIndices[d]! * outputStrides[d]!;
-    }
-
-    // Get source value using direct typed array access
-    let inputOffset = 0;
-    for (let d = 0; d < ndim; d++) {
-      inputOffset += indices[d]! * inputStrides[d]!;
-    }
-
-    // Write to output
-    if (isBigInt) {
-      const src = srcData as BigInt64Array | BigUint64Array;
-      const dst = outputData as BigInt64Array | BigUint64Array;
-      dst[outputOffset] = src[inputOffset]!;
-    } else {
-      const src = srcData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-      const dst = outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>;
-      dst[outputOffset] = src[inputOffset]!;
-    }
-
-    // Increment indices
-    for (let d = ndim - 1; d >= 0; d--) {
-      indices[d]++;
-      if (indices[d]! < shape[d]!) {
-        break;
-      }
-      indices[d] = 0;
-    }
-  }
-
-  return ArrayStorage.fromData(outputData, outputShape, dtype);
+  return ArrayStorage.fromDataShared(
+    storage.data,
+    newShape,
+    dtype,
+    strides,
+    newOffset,
+    storage.wasmRegion
+  );
 }
 
 /**
@@ -1496,25 +1455,42 @@ export function roll(
 
     const flatStorage = flatten(storage);
 
-    const Constructor = getTypedArrayConstructor(dtype);
-    if (!Constructor) {
-      throw new Error(`Cannot roll array with dtype ${dtype}`);
-    }
-    const outputData = new Constructor(size);
+    const rollResult = ArrayStorage.empty([...shape], dtype);
+    const outputData = rollResult.data;
     const isBigInt = isBigIntDType(dtype);
 
+    // Float16Array optimization: bulk-convert for faster per-element access
+    if (dtype === 'float16' && hasFloat16 && flatStorage.isCContiguous) {
+      const f32Src = new Float32Array(
+        (flatStorage.data as Float16Array).subarray(flatStorage.offset, flatStorage.offset + size)
+      );
+      const f32Out = new Float32Array(size);
+      for (let i = 0; i < size; i++) {
+        const sourceIdx = (((i - flatShift) % size) + size) % size;
+        f32Out[i] = f32Src[sourceIdx]!;
+      }
+      (outputData as Float16Array).set(f32Out);
+      return rollResult;
+    }
+
+    const isComplex = isComplexDType(dtype);
     for (let i = 0; i < size; i++) {
       const sourceIdx = (((i - flatShift) % size) + size) % size;
-      const value = flatStorage.iget(sourceIdx);
-      if (isBigInt) {
-        (outputData as BigInt64Array | BigUint64Array)[i] = value as bigint;
+      if (isComplex) {
+        const value = flatStorage.iget(sourceIdx) as Complex;
+        (outputData as Float64Array | Float32Array)[i * 2] = value.re;
+        (outputData as Float64Array | Float32Array)[i * 2 + 1] = value.im;
+      } else if (isBigInt) {
+        (outputData as BigInt64Array | BigUint64Array)[i] = flatStorage.iget(sourceIdx) as bigint;
       } else {
-        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = value as number;
+        (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = flatStorage.iget(
+          sourceIdx
+        ) as number;
       }
     }
 
     // Reshape back to original shape
-    return ArrayStorage.fromData(outputData, [...shape], dtype);
+    return rollResult;
   }
 
   // Handle axis specified case
@@ -1535,16 +1511,48 @@ export function roll(
   });
 
   // Create output array
-  const Constructor = getTypedArrayConstructor(dtype);
-  if (!Constructor) {
-    throw new Error(`Cannot roll array with dtype ${dtype}`);
-  }
-  const outputData = new Constructor(size);
+  const axisRollResult = ArrayStorage.empty([...shape], dtype);
+  const outputData = axisRollResult.data;
   const isBigInt = isBigIntDType(dtype);
 
   // Iterate through all output positions
   const outputIndices = new Array(ndim).fill(0);
 
+  // Float16Array optimization: bulk-convert for faster per-element access
+  if (dtype === 'float16' && hasFloat16 && storage.isCContiguous) {
+    const f32Src = new Float32Array(
+      (storage.data as Float16Array).subarray(storage.offset, storage.offset + size)
+    );
+    const f32Out = new Float32Array(size);
+    const srcStrides = storage.strides;
+
+    for (let i = 0; i < size; i++) {
+      const sourceIndices = [...outputIndices];
+      for (let j = 0; j < normalizedAxes.length; j++) {
+        const ax = normalizedAxes[j]!;
+        const axisSize = shape[ax]!;
+        const sh = shifts[j]!;
+        sourceIndices[ax] = (((sourceIndices[ax]! - sh) % axisSize) + axisSize) % axisSize;
+      }
+
+      let srcIdx = 0;
+      for (let d = 0; d < ndim; d++) {
+        srcIdx += sourceIndices[d]! * srcStrides[d]!;
+      }
+      f32Out[i] = f32Src[srcIdx]!;
+
+      for (let d = ndim - 1; d >= 0; d--) {
+        outputIndices[d]++;
+        if (outputIndices[d]! < shape[d]!) break;
+        outputIndices[d] = 0;
+      }
+    }
+
+    (outputData as Float16Array).set(f32Out);
+    return axisRollResult;
+  }
+
+  const isComplex = isComplexDType(dtype);
   for (let i = 0; i < size; i++) {
     // Compute source indices by rolling back
     const sourceIndices = [...outputIndices];
@@ -1560,13 +1568,22 @@ export function roll(
     for (let d = 0; d < ndim; d++) {
       sourceOffset += sourceIndices[d]! * storage.strides[d]!;
     }
-    const value = storage.data[sourceOffset];
 
     // Write to output
-    if (isBigInt) {
-      (outputData as BigInt64Array | BigUint64Array)[i] = value as bigint;
+    if (isComplex) {
+      const physSrc = sourceOffset * 2;
+      (outputData as Float64Array | Float32Array)[i * 2] = (
+        storage.data as Float64Array | Float32Array
+      )[physSrc]!;
+      (outputData as Float64Array | Float32Array)[i * 2 + 1] = (
+        storage.data as Float64Array | Float32Array
+      )[physSrc + 1]!;
+    } else if (isBigInt) {
+      (outputData as BigInt64Array | BigUint64Array)[i] = storage.data[sourceOffset] as bigint;
     } else {
-      (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = value as number;
+      (outputData as Exclude<TypedArray, BigInt64Array | BigUint64Array>)[i] = storage.data[
+        sourceOffset
+      ] as number;
     }
 
     // Increment output indices
@@ -1579,7 +1596,7 @@ export function roll(
     }
   }
 
-  return ArrayStorage.fromData(outputData, [...shape], dtype);
+  return axisRollResult;
 }
 
 /**
@@ -1666,7 +1683,8 @@ export function resize(storage: ArrayStorage, newShape: number[]): ArrayStorage 
   if (!Constructor) {
     throw new Error(`Cannot resize array with dtype ${dtype}`);
   }
-  const outputData = new Constructor(newSize);
+  const resizeResult = ArrayStorage.empty(newShape, dtype);
+  const outputData = resizeResult.data;
   const isBigInt = isBigIntDType(dtype);
 
   // Fill output by cycling through source data
@@ -1680,7 +1698,7 @@ export function resize(storage: ArrayStorage, newShape: number[]): ArrayStorage 
     }
   }
 
-  return ArrayStorage.fromData(outputData, newShape, dtype);
+  return resizeResult;
 }
 
 /**

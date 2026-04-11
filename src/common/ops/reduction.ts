@@ -6,14 +6,77 @@
  */
 
 import { ArrayStorage } from '../storage';
-import { isBigIntDType, isComplexDType, throwIfComplex, type DType } from '../dtype';
+import {
+  hasFloat16,
+  isBigIntDType,
+  isComplexDType,
+  isFloatDType,
+  throwIfComplex,
+  reductionAccumDtype,
+  type DType,
+} from '../dtype';
 import { computeStrides, precomputeAxisOffsets } from '../internal/indexing';
 import { Complex } from '../complex';
+import {
+  wasmReduceSum,
+  wasmReduceSumStrided,
+  wasmReduceSumStridedComplex,
+  wasmReduceSumComplex,
+} from '../wasm/reduce_sum';
+import { wasmReduceMax, wasmReduceMaxStrided } from '../wasm/reduce_max';
+import { wasmReduceMin, wasmReduceMinStrided } from '../wasm/reduce_min';
+import { wasmReduceArgmax, wasmReduceArgmaxStrided } from '../wasm/reduce_argmax';
+import { wasmReduceArgmin, wasmReduceArgminStrided } from '../wasm/reduce_argmin';
+import { wasmReduceMean, wasmReduceMeanStrided } from '../wasm/reduce_mean';
+import { wasmReduceVar } from '../wasm/reduce_var';
+import { wasmReduceNansum } from '../wasm/reduce_nansum';
+import { wasmReduceNanmin } from '../wasm/reduce_nanmin';
+import { wasmReduceNanmax } from '../wasm/reduce_nanmax';
+import {
+  wasmReduceProd,
+  wasmReduceProdStrided,
+  wasmReduceProdStridedComplex,
+} from '../wasm/reduce_prod';
+import { wasmReduceQuantile, wasmReduceQuantileStrided } from '../wasm/reduce_quantile';
+import { wasmReduceAny } from '../wasm/reduce_any';
+import { wasmReduceAll } from '../wasm/reduce_all';
+import { wasmReduceStd } from '../wasm/reduce_std';
 
 // Reusable Float32Array accumulators — writing to f32acc[0] implicitly rounds
 // to float32 precision (same as Math.fround) but V8 optimizes typed-array
 // stores better than function calls in hot loops.
 const f32acc = new Float32Array(2); // [0]=primary, [1]=secondary (for complex im)
+
+// Float16Array accumulator for matching NumPy's float16 reduction precision.
+// When native Float16Array is available, accumulating via f16acc[0] rounds to
+// float16 at each step — matching NumPy's overflow/precision behavior exactly.
+const f16acc: Float16Array | null =
+  typeof globalThis.Float16Array !== 'undefined' ? new Float16Array(2) : null;
+
+/**
+ * Get the appropriate typed accumulator for a dtype.
+ * Returns f16acc for float16 (native only), f32acc for float32, or null for float64/others.
+ * Writing to acc[0] implicitly rounds to the dtype's precision at each step.
+ */
+function getFloatAcc(dtype: DType): Float16Array | Float32Array | null {
+  if (dtype === 'float16') return f16acc;
+  if (dtype === 'float32') return f32acc;
+  return null;
+}
+
+/**
+ * Round a scalar value to the precision of the given dtype.
+ * For float16 (native) and float32, writes to a TypedArray element and reads back.
+ * For float64 and fallback float16, returns the value unchanged.
+ */
+function roundToDtype(value: number, dtype: DType): number {
+  const acc = getFloatAcc(dtype);
+  if (acc) {
+    acc[0] = value;
+    return acc[0]!;
+  }
+  return value;
+}
 
 /**
  * Promote narrow integer dtypes for accumulation, matching NumPy behavior.
@@ -25,6 +88,7 @@ const f32acc = new Float32Array(2); // [0]=primary, [1]=secondary (for complex i
 /** For sum/prod: promote narrow ints to int64 (matches NumPy) */
 function intAccumulationDtype(dtype: DType): DType {
   switch (dtype) {
+    case 'bool':
     case 'int8':
     case 'int16':
     case 'int32':
@@ -41,6 +105,7 @@ function intAccumulationDtype(dtype: DType): DType {
 /** For mean/std/var: promote all ints to float64 (matches NumPy) */
 function floatAccumulationDtype(dtype: DType): DType {
   switch (dtype) {
+    case 'bool':
     case 'int8':
     case 'int16':
     case 'int32':
@@ -85,8 +150,16 @@ export function sum(
   const contiguous = storage.isCContiguous;
 
   if (axis === undefined) {
+    // WASM fast path for full-array sum (non-complex)
+    const wasmSum = wasmReduceSum(storage);
+    if (wasmSum !== null) return wasmSum;
+
     // Sum all elements - return scalar (or Complex for complex arrays)
     if (isComplexDType(dtype)) {
+      // WASM fast path for complex global sum
+      const wasmCSum = wasmReduceSumComplex(storage);
+      if (wasmCSum !== null) return new Complex(wasmCSum[0], wasmCSum[1]);
+
       let totalRe = 0;
       let totalIm = 0;
       if (contiguous) {
@@ -116,18 +189,25 @@ export function sum(
         }
       }
       return Number(total);
-    } else if (dtype === 'float32') {
-      f32acc[0] = 0;
+    } else if (dtype === 'float32' || (dtype === 'float16' && f16acc)) {
+      const acc = getFloatAcc(dtype)!;
+      acc[0] = 0;
       if (contiguous) {
+        // Bulk-convert Float16Array to Float32Array to avoid per-element f16 overhead
+        const f32 =
+          dtype === 'float16'
+            ? new Float32Array((data as Float16Array).subarray(off, off + size))
+            : data;
+        const f32off = dtype === 'float16' ? 0 : off;
         for (let i = 0; i < size; i++) {
-          f32acc[0] += Number(data[off + i]!);
+          acc[0] += Number(f32[f32off + i]!);
         }
       } else {
         for (let i = 0; i < size; i++) {
-          f32acc[0] += Number(storage.iget(i));
+          acc[0] += Number(storage.iget(i));
         }
       }
-      return f32acc[0]!;
+      return acc[0]!;
     } else {
       let total = 0;
       if (contiguous) {
@@ -171,13 +251,63 @@ export function sum(
     return out;
   }
 
-  // Create result storage with promoted dtype
-  const result = ArrayStorage.zeros(outputShape, outDtype);
-  const resultData = result.data;
-
   // Perform reduction along axis
   const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
+
+  // WASM strided fast path: accumulate in f64, convert to output dtype after
+  if (contiguous && !isComplexDType(dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceSumStrided(storage, wasmOuter, axisSize, innerSize);
+    if (wasmResult) {
+      const outShape = keepdims ? shape.map((s, i) => (i === normalizedAxis ? 1 : s)) : outputShape;
+      if (outDtype === 'float64') {
+        // Share the WASM region directly — no copy needed
+        const strides: number[] = new Array(outShape.length);
+        let s = 1;
+        for (let i = outShape.length - 1; i >= 0; i--) {
+          strides[i] = s;
+          s *= outShape[i]!;
+        }
+        const shared = ArrayStorage.fromDataShared(
+          wasmResult.data,
+          outShape,
+          outDtype,
+          strides,
+          0,
+          wasmResult.wasmRegion
+        );
+        wasmResult.dispose();
+        return shared;
+      }
+      try {
+        if (outDtype === 'float32') {
+          const f32Result = ArrayStorage.empty(outShape, outDtype);
+          const f32 = f32Result.data as Float32Array;
+          const f64 = wasmResult.data as Float64Array;
+          for (let i = 0; i < f64.length; i++) f32[i] = f64[i]!;
+          return f32Result;
+        }
+        // int64/uint64 output — need a result buffer for conversion
+        const intResult = ArrayStorage.zeros(outputShape, outDtype);
+        const intResultData = intResult.data;
+        const f64Data = wasmResult.data as Float64Array;
+        for (let i = 0; i < f64Data.length; i++)
+          intResultData[i] =
+            intResultData instanceof BigInt64Array || intResultData instanceof BigUint64Array
+              ? (BigInt(Math.round(f64Data[i]!)) as bigint)
+              : f64Data[i]!;
+        return keepdims ? ArrayStorage.fromData(intResultData, outShape, outDtype) : intResult;
+      } finally {
+        wasmResult.dispose();
+      }
+    }
+  }
+
+  // Create result storage with promoted dtype
+  const result = ArrayStorage.zeros(outputShape, outDtype);
+  const resultData = result.data;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -188,7 +318,30 @@ export function sum(
   );
 
   if (isComplexDType(dtype)) {
-    // Complex sum along axis
+    // WASM fast path for complex sum along axis
+    if (contiguous) {
+      const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+      const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+      const wasmResult = wasmReduceSumStridedComplex(storage, wasmOuter, axisSize, innerSize);
+      if (wasmResult) {
+        const outShape = keepdims
+          ? shape.map((s, i) => (i === normalizedAxis ? 1 : s))
+          : outputShape;
+        const shared = ArrayStorage.fromDataShared(
+          wasmResult.data,
+          outShape,
+          dtype,
+          computeStrides(outShape),
+          0,
+          wasmResult.wasmRegion
+        );
+        wasmResult.dispose();
+        result.dispose(); // free the pre-allocated JS fallback result
+        return shared;
+      }
+    }
+
+    // Complex sum along axis — JS fallback
     const complexData = data as Float64Array | Float32Array;
     const resultComplex = resultData as Float64Array | Float32Array;
 
@@ -233,26 +386,29 @@ export function sum(
       resultTyped[outerIdx] = sumVal;
     }
   } else if (isBigIntDType(outDtype)) {
-    // Input is narrow int (int8/16/32, uint8/16/32) promoted to int64/uint64
+    // Input is narrow int (int8/16/32, uint8/16/32) promoted to int64/uint64.
+    // Accumulate as Number (53-bit precision, sufficient for practical axis sizes)
+    // then convert to BigInt once — avoids per-element BigInt(Number()) overhead.
     const resultTyped = resultData as BigInt64Array | BigUint64Array;
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-      let sumVal = BigInt(0);
+      let sumVal = 0;
       let bufIdx = baseOffsets[outerIdx]!;
       for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-        sumVal += BigInt(Number(data[bufIdx]!));
+        sumVal += Number(data[bufIdx]!);
         bufIdx += axisStr;
       }
-      resultTyped[outerIdx] = sumVal;
+      resultTyped[outerIdx] = BigInt(Math.round(sumVal));
     }
-  } else if (dtype === 'float32') {
+  } else if (dtype === 'float32' || (dtype === 'float16' && f16acc)) {
+    const acc = getFloatAcc(dtype)!;
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-      f32acc[0] = 0;
+      acc[0] = 0;
       let bufIdx = baseOffsets[outerIdx]!;
       for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-        f32acc[0] += Number(data[bufIdx]!);
+        acc[0] += Number(data[bufIdx]!);
         bufIdx += axisStr;
       }
-      resultData[outerIdx] = f32acc[0]!;
+      resultData[outerIdx] = acc[0]!;
     }
   } else {
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
@@ -290,6 +446,27 @@ export function mean(
   const shape = storage.shape;
 
   if (axis === undefined) {
+    // WASM fast path for full-array mean (non-complex)
+    const wasmResult = wasmReduceMean(storage);
+    if (wasmResult !== null) return wasmResult;
+
+    // NumPy computes mean in higher precision to avoid overflow, then casts back.
+    // For float16/float32: accumulate in float64, divide, then round to input dtype.
+    if (dtype === 'float16' || dtype === 'float32') {
+      let total = 0;
+      const off2 = storage.offset;
+      if (storage.isCContiguous) {
+        for (let i = 0; i < storage.size; i++) {
+          total += Number(storage.data[off2 + i]);
+        }
+      } else {
+        for (let i = 0; i < storage.size; i++) {
+          total += Number(storage.iget(i));
+        }
+      }
+      return roundToDtype(total / storage.size, dtype);
+    }
+
     const sumResult = sum(storage);
     if (sumResult instanceof Complex) {
       return new Complex(sumResult.re / storage.size, sumResult.im / storage.size);
@@ -306,6 +483,83 @@ export function mean(
     throw new Error(`axis ${axis} is out of bounds for array of dimension ${shape.length}`);
   }
 
+  // WASM strided fast path for contiguous non-complex mean
+  if (storage.isCContiguous && !isComplexDType(dtype)) {
+    const axisSize = shape[normalizedAxis]!;
+    const outputShape = keepdims
+      ? shape.map((s, i) => (i === normalizedAxis ? 1 : s))
+      : Array.from(shape).filter((_, i) => i !== normalizedAxis);
+    const outerSize = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceMeanStrided(storage, outerSize, axisSize, innerSize);
+    if (wasmResult) {
+      // NumPy mean: float16→float16, float32→float32, int→float64
+      const outDtype = isFloatDType(dtype) ? dtype : 'float64';
+      if (outDtype === 'float64') {
+        const strides: number[] = new Array(outputShape.length);
+        let s = 1;
+        for (let i = outputShape.length - 1; i >= 0; i--) {
+          strides[i] = s;
+          s *= outputShape[i]!;
+        }
+        const shared = ArrayStorage.fromDataShared(
+          wasmResult.data,
+          outputShape,
+          'float64',
+          strides,
+          0,
+          wasmResult.wasmRegion
+        );
+        wasmResult.dispose();
+        return shared;
+      }
+      // float16/float32: cast f64 output back to input dtype via .set()
+      const outStorage = ArrayStorage.empty(outputShape, outDtype);
+      (outStorage.data as Float32Array | Float16Array).set(wasmResult.data as Float64Array);
+      wasmResult.dispose();
+      return outStorage;
+    }
+  }
+
+  // For float16/float32: compute sum in float64 to avoid overflow, then round.
+  // NumPy's mean uses higher-precision accumulation internally.
+  let sumStorage: ArrayStorage;
+  if (dtype === 'float16' || dtype === 'float32') {
+    // Convert to float64, sum, divide, convert back
+    const f64Storage = ArrayStorage.zeros(Array.from(shape), 'float64');
+    const srcData = storage.data;
+    const dstData = f64Storage.data as Float64Array;
+    const off2 = storage.offset;
+    if (storage.isCContiguous) {
+      const src =
+        dtype === 'float16' && hasFloat16
+          ? new Float32Array((srcData as Float16Array).subarray(off2, off2 + storage.size))
+          : srcData;
+      const srcOff = dtype === 'float16' && hasFloat16 ? 0 : off2;
+      for (let i = 0; i < storage.size; i++) dstData[i] = Number(src[srcOff + i]);
+    } else {
+      for (let i = 0; i < storage.size; i++) dstData[i] = Number(storage.iget(i));
+    }
+    const f64Sum = sum(f64Storage, normalizedAxis, keepdims);
+    f64Storage.dispose();
+    if (typeof f64Sum === 'number') {
+      return roundToDtype(f64Sum / shape[normalizedAxis]!, dtype);
+    }
+    sumStorage = f64Sum as ArrayStorage;
+    try {
+      const divisor = shape[normalizedAxis]!;
+      const resultData = sumStorage.data as Float64Array;
+      const outResult = ArrayStorage.empty(Array.from(sumStorage.shape), dtype);
+      const outData = outResult.data;
+      for (let i = 0; i < resultData.length; i++) {
+        (outData as Float64Array)[i] = resultData[i]! / divisor;
+      }
+      return outResult;
+    } finally {
+      sumStorage.dispose();
+    }
+  }
+
   const sumResult = sum(storage, axis, keepdims);
   if (typeof sumResult === 'number') {
     return sumResult / shape[normalizedAxis]!;
@@ -317,40 +571,44 @@ export function mean(
     );
   }
 
-  // Divide by the size of the reduced axis
-  const divisor = shape[normalizedAxis]!;
+  try {
+    // Divide by the size of the reduced axis
+    const divisor = shape[normalizedAxis]!;
 
-  // For complex dtypes, mean stays complex
-  // For integer dtypes, mean returns float64 (matching NumPy behavior)
-  const resultDtype = floatAccumulationDtype(dtype);
+    // For complex dtypes, mean stays complex
+    // For integer dtypes, mean returns float64 (matching NumPy behavior)
+    const resultDtype = floatAccumulationDtype(dtype);
 
-  const result = ArrayStorage.zeros(Array.from(sumResult.shape), resultDtype);
-  const resultData = result.data;
-  const sumData = sumResult.data;
-  const sumDtype = sumResult.dtype as DType;
+    const result = ArrayStorage.zeros(Array.from(sumResult.shape), resultDtype);
+    const resultData = result.data;
+    const sumData = sumResult.data;
+    const sumDtype = sumResult.dtype as DType;
 
-  if (isComplexDType(dtype)) {
-    // Complex: divide both real and imaginary parts
-    const sumComplex = sumData as Float64Array | Float32Array;
-    const resultComplex = resultData as Float64Array | Float32Array;
-    const size = sumResult.size;
-    for (let i = 0; i < size; i++) {
-      resultComplex[i * 2] = sumComplex[i * 2]! / divisor;
-      resultComplex[i * 2 + 1] = sumComplex[i * 2 + 1]! / divisor;
+    if (isComplexDType(dtype)) {
+      // Complex: divide both real and imaginary parts
+      const sumComplex = sumData as Float64Array | Float32Array;
+      const resultComplex = resultData as Float64Array | Float32Array;
+      const size = sumResult.size;
+      for (let i = 0; i < size; i++) {
+        resultComplex[i * 2] = sumComplex[i * 2]! / divisor;
+        resultComplex[i * 2 + 1] = sumComplex[i * 2 + 1]! / divisor;
+      }
+    } else if (isBigIntDType(sumDtype)) {
+      // Convert BigInt sum results to float for mean
+      const sumTyped = sumData as BigInt64Array | BigUint64Array;
+      for (let i = 0; i < resultData.length; i++) {
+        resultData[i] = Number(sumTyped[i]!) / divisor;
+      }
+    } else {
+      for (let i = 0; i < resultData.length; i++) {
+        resultData[i] = Number(sumData[i]!) / divisor;
+      }
     }
-  } else if (isBigIntDType(sumDtype)) {
-    // Convert BigInt sum results to float for mean
-    const sumTyped = sumData as BigInt64Array | BigUint64Array;
-    for (let i = 0; i < resultData.length; i++) {
-      resultData[i] = Number(sumTyped[i]!) / divisor;
-    }
-  } else {
-    for (let i = 0; i < resultData.length; i++) {
-      resultData[i] = Number(sumData[i]!) / divisor;
-    }
+
+    return result;
+  } finally {
+    sumResult.dispose();
   }
-
-  return result;
 }
 
 /**
@@ -466,6 +724,10 @@ export function max(
   }
 
   if (axis === undefined) {
+    // WASM fast path for full-array max (non-complex)
+    const wasmResult = wasmReduceMax(storage);
+    if (wasmResult !== null) return wasmResult;
+
     // Max of all elements - return scalar
     if (size === 0) {
       throw new Error('max of empty array');
@@ -516,13 +778,39 @@ export function max(
     return wrapScalarKeepdims(scalar as number | bigint, ndim, dtype);
   }
 
-  // Create result storage
-  const result = ArrayStorage.zeros(outputShape, dtype);
-  const resultData = result.data;
-
   // Perform reduction along axis
   const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
+
+  // WASM strided fast path for max (output dtype matches input dtype)
+  if (storage.isCContiguous && !isComplexDType(dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceMaxStrided(storage, wasmOuter, axisSize, innerSize);
+    if (wasmResult) {
+      const outShape = keepdims ? shape.map((s, i) => (i === normalizedAxis ? 1 : s)) : outputShape;
+      const strides: number[] = new Array(outShape.length);
+      let s = 1;
+      for (let i = outShape.length - 1; i >= 0; i--) {
+        strides[i] = s;
+        s *= outShape[i]!;
+      }
+      const shared = ArrayStorage.fromDataShared(
+        wasmResult.data,
+        outShape,
+        dtype,
+        strides,
+        0,
+        wasmResult.wasmRegion
+      );
+      wasmResult.dispose();
+      return shared;
+    }
+  }
+
+  // Create result storage
+  const result = ArrayStorage.zeros(outputShape, dtype);
+  const resultData = result.data;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -594,6 +882,10 @@ export function prod(
   const contiguous = storage.isCContiguous;
 
   if (axis === undefined) {
+    // WASM fast path for full-array product (non-complex)
+    const wasmProd = wasmReduceProd(storage);
+    if (wasmProd !== null) return wasmProd;
+
     // Product of all elements - return scalar (or Complex for complex arrays)
     if (isComplexDType(dtype)) {
       let prodRe = 1;
@@ -633,18 +925,19 @@ export function prod(
         }
       }
       return Number(product);
-    } else if (dtype === 'float32') {
-      f32acc[0] = 1;
+    } else if (dtype === 'float32' || (dtype === 'float16' && f16acc)) {
+      const acc = getFloatAcc(dtype)!;
+      acc[0] = 1;
       if (contiguous) {
         for (let i = 0; i < size; i++) {
-          f32acc[0] *= Number(data[off + i]!);
+          acc[0] *= Number(data[off + i]!);
         }
       } else {
         for (let i = 0; i < size; i++) {
-          f32acc[0] *= Number(storage.iget(i));
+          acc[0] *= Number(storage.iget(i));
         }
       }
-      return f32acc[0]!;
+      return acc[0]!;
     } else {
       let product = 1;
       if (contiguous) {
@@ -686,13 +979,39 @@ export function prod(
     return wrapScalarKeepdims(scalar as number | bigint | Complex, ndim, outDtype);
   }
 
-  // Create result storage with promoted dtype
-  const result = ArrayStorage.zeros(outputShape, outDtype);
-  const resultData = result.data;
-
   // Perform reduction along axis
   const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
+
+  // WASM strided fast path for prod
+  if (contiguous && !isComplexDType(dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceProdStrided(storage, wasmOuter, axisSize, innerSize);
+    if (wasmResult) {
+      const outShape = keepdims ? shape.map((s, i) => (i === normalizedAxis ? 1 : s)) : outputShape;
+      const strides: number[] = new Array(outShape.length);
+      let s = 1;
+      for (let i = outShape.length - 1; i >= 0; i--) {
+        strides[i] = s;
+        s *= outShape[i]!;
+      }
+      const shared = ArrayStorage.fromDataShared(
+        wasmResult.data,
+        outShape,
+        outDtype,
+        strides,
+        0,
+        wasmResult.wasmRegion
+      );
+      wasmResult.dispose();
+      return shared;
+    }
+  }
+
+  // Create result storage with promoted dtype
+  const result = ArrayStorage.zeros(outputShape, outDtype);
+  const resultData = result.data;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -703,7 +1022,30 @@ export function prod(
   );
 
   if (isComplexDType(dtype)) {
-    // Complex product along axis
+    // WASM fast path for complex prod along axis
+    if (contiguous) {
+      const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+      const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+      const wasmResult = wasmReduceProdStridedComplex(storage, wasmOuter, axisSize, innerSize);
+      if (wasmResult) {
+        const outShape = keepdims
+          ? shape.map((s, i) => (i === normalizedAxis ? 1 : s))
+          : outputShape;
+        const shared = ArrayStorage.fromDataShared(
+          wasmResult.data,
+          outShape,
+          dtype,
+          computeStrides(outShape),
+          0,
+          wasmResult.wasmRegion
+        );
+        wasmResult.dispose();
+        result.dispose(); // free the pre-allocated JS fallback result
+        return shared;
+      }
+    }
+
+    // Complex product along axis — JS fallback
     const complexData = data as Float64Array | Float32Array;
     const resultComplex = resultData as Float64Array | Float32Array;
 
@@ -767,15 +1109,16 @@ export function prod(
       }
       resultTyped[outerIdx] = prodVal;
     }
-  } else if (dtype === 'float32') {
+  } else if (dtype === 'float32' || (dtype === 'float16' && f16acc)) {
+    const acc = getFloatAcc(dtype)!;
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-      f32acc[0] = 1;
+      acc[0] = 1;
       let bufIdx = baseOffsets[outerIdx]!;
       for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-        f32acc[0] *= Number(data[bufIdx]!);
+        acc[0] *= Number(data[bufIdx]!);
         bufIdx += axisStr;
       }
-      resultData[outerIdx] = f32acc[0]!;
+      resultData[outerIdx] = acc[0]!;
     }
   } else {
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
@@ -912,6 +1255,10 @@ export function min(
   }
 
   if (axis === undefined) {
+    // WASM fast path for full-array min (non-complex)
+    const wasmResult = wasmReduceMin(storage);
+    if (wasmResult !== null) return wasmResult;
+
     // Min of all elements - return scalar
     if (size === 0) {
       throw new Error('min of empty array');
@@ -962,13 +1309,39 @@ export function min(
     return wrapScalarKeepdims(scalar as number | bigint, ndim, dtype);
   }
 
-  // Create result storage
-  const result = ArrayStorage.zeros(outputShape, dtype);
-  const resultData = result.data;
-
   // Perform reduction along axis
   const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
+
+  // WASM strided fast path for min (output dtype matches input dtype)
+  if (storage.isCContiguous && !isComplexDType(dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceMinStrided(storage, wasmOuter, axisSize, innerSize);
+    if (wasmResult) {
+      const outShape = keepdims ? shape.map((s, i) => (i === normalizedAxis ? 1 : s)) : outputShape;
+      const strides: number[] = new Array(outShape.length);
+      let s = 1;
+      for (let i = outShape.length - 1; i >= 0; i--) {
+        strides[i] = s;
+        s *= outShape[i]!;
+      }
+      const shared = ArrayStorage.fromDataShared(
+        wasmResult.data,
+        outShape,
+        dtype,
+        strides,
+        0,
+        wasmResult.wasmRegion
+      );
+      wasmResult.dispose();
+      return shared;
+    }
+  }
+
+  // Create result storage
+  const result = ArrayStorage.zeros(outputShape, dtype);
+  const resultData = result.data;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -1049,6 +1422,10 @@ export function argmin(storage: ArrayStorage, axis?: number): ArrayStorage | num
   const contiguous = storage.isCContiguous;
 
   if (axis === undefined) {
+    // WASM fast path for full-array argmin (non-complex)
+    const wasmResult = wasmReduceArgmin(storage);
+    if (wasmResult !== null) return wasmResult;
+
     if (size === 0) {
       throw new Error('argmin of empty array');
     }
@@ -1136,11 +1513,37 @@ export function argmin(storage: ArrayStorage, axis?: number): ArrayStorage | num
   }
 
   // Create result storage with int32 dtype (indices are always integers)
+  const axisSize = shape[normalizedAxis]!;
+
+  // WASM strided fast path for argmin (output is always int32)
+  if (storage.isCContiguous && !isComplexDType(dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceArgminStrided(storage, wasmOuter, axisSize, innerSize);
+    if (wasmResult) {
+      const outStrides: number[] = new Array(outputShape.length);
+      let s = 1;
+      for (let i = outputShape.length - 1; i >= 0; i--) {
+        outStrides[i] = s;
+        s *= outputShape[i]!;
+      }
+      const shared = ArrayStorage.fromDataShared(
+        wasmResult.data,
+        outputShape,
+        'int32',
+        outStrides,
+        0,
+        wasmResult.wasmRegion
+      );
+      wasmResult.dispose();
+      return shared;
+    }
+  }
+
   const result = ArrayStorage.zeros(outputShape, 'int32');
   const resultData = result.data;
 
   // Perform reduction along axis
-  const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
@@ -1226,6 +1629,10 @@ export function argmax(storage: ArrayStorage, axis?: number): ArrayStorage | num
   const contiguous = storage.isCContiguous;
 
   if (axis === undefined) {
+    // WASM fast path for full-array argmax (non-complex)
+    const wasmResult = wasmReduceArgmax(storage);
+    if (wasmResult !== null) return wasmResult;
+
     if (size === 0) {
       throw new Error('argmax of empty array');
     }
@@ -1304,11 +1711,37 @@ export function argmax(storage: ArrayStorage, axis?: number): ArrayStorage | num
   }
 
   // Create result storage with int32 dtype (indices are always integers)
+  const axisSize = shape[normalizedAxis]!;
+
+  // WASM strided fast path for argmax (output is always int32)
+  if (storage.isCContiguous && !isComplexDType(dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceArgmaxStrided(storage, wasmOuter, axisSize, innerSize);
+    if (wasmResult) {
+      const outStrides: number[] = new Array(outputShape.length);
+      let s = 1;
+      for (let i = outputShape.length - 1; i >= 0; i--) {
+        outStrides[i] = s;
+        s *= outputShape[i]!;
+      }
+      const shared = ArrayStorage.fromDataShared(
+        wasmResult.data,
+        outputShape,
+        'int32',
+        outStrides,
+        0,
+        wasmResult.wasmRegion
+      );
+      wasmResult.dispose();
+      return shared;
+    }
+  }
+
   const result = ArrayStorage.zeros(outputShape, 'int32');
   const resultData = result.data;
 
   // Perform reduction along axis
-  const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
@@ -1403,12 +1836,29 @@ export function variance(
   const off = storage.offset;
   const inputStrides = storage.strides;
 
-  // Compute mean
-  const meanResult = mean(storage, axis, keepdims);
+  // Compute mean for var.
+  // NumPy's var does NOT promote f16→f32 for its internal mean (unlike standalone mean()),
+  // so f16 sum can overflow → inf mean → inf var. We must match this behavior.
+  let meanResult: ArrayStorage | number | Complex;
+  // Compute mean. For f16 variance, NumPy's var does NOT promote its internal mean
+  // to f32 (unlike standalone mean()). NumPy computes sum(x)/N where sum overflows in f16.
+  // We compute the f64 sum, cast to f16 (which overflows like NumPy), then divide.
+  if (dtype === 'float16' && axis === undefined && f16acc) {
+    const sumResult = sum(storage);
+    f16acc[0] = sumResult as number; // cast sum to f16 (overflow → inf)
+    f16acc[0] /= size; // inf/N = inf, matching NumPy
+    meanResult = f16acc[0]!;
+  } else {
+    meanResult = mean(storage, axis, keepdims);
+  }
 
   const contiguous = storage.isCContiguous;
 
   if (axis === undefined) {
+    // WASM fast path for full-array variance (non-complex)
+    const wasmResult = wasmReduceVar(storage);
+    if (wasmResult !== null) return wasmResult;
+
     // Variance of all elements - return scalar
     if (isComplexDType(dtype)) {
       const meanComplex = meanResult as Complex;
@@ -1436,6 +1886,24 @@ export function variance(
     }
 
     const meanVal = meanResult as number;
+    const acc = getFloatAcc(dtype);
+    if (acc) {
+      // float16/float32: accumulate in native precision to match NumPy overflow behavior
+      acc[0] = 0;
+      if (contiguous) {
+        for (let i = 0; i < size; i++) {
+          const diff = Number(data[off + i]!) - meanVal;
+          acc[0] += diff * diff;
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          const diff = Number(storage.iget(i)) - meanVal;
+          acc[0] += diff * diff;
+        }
+      }
+      acc[0] /= size - ddof;
+      return acc[0]!;
+    }
     let sumSqDiff = 0;
 
     if (contiguous) {
@@ -1464,68 +1932,93 @@ export function variance(
 
   const axisSize = shape[normalizedAxis]!;
   const meanArray = meanResult as ArrayStorage;
-  const meanData = meanArray.data;
 
-  // Compute output shape (same as mean's output shape)
-  const outputShape = keepdims
-    ? meanArray.shape
-    : Array.from(shape).filter((_, i) => i !== normalizedAxis);
+  try {
+    const meanData = meanArray.data;
 
-  // Result is always float64 for variance (even for complex input)
-  const result = ArrayStorage.zeros(Array.from(outputShape), 'float64');
-  const resultData = result.data;
+    // Compute output shape (same as mean's output shape)
+    const outputShape = keepdims
+      ? meanArray.shape
+      : Array.from(shape).filter((_, i) => i !== normalizedAxis);
 
-  const outerSize = outputShape.reduce((a, b) => a * b, 1);
+    // Result is always float64 for variance (even for complex input)
+    const result = ArrayStorage.zeros(Array.from(outputShape), 'float64');
+    const resultData = result.data;
 
-  const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
-    shape,
-    inputStrides,
-    off,
-    normalizedAxis,
-    outerSize
-  );
+    const outerSize = outputShape.reduce((a, b) => a * b, 1);
 
-  if (isComplexDType(dtype)) {
-    // Complex variance along axis: Var(X) = E[|X - μ|²]
-    const complexData = data as Float64Array | Float32Array;
-    const meanComplex = meanData as Float64Array | Float32Array;
+    const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
+      shape,
+      inputStrides,
+      off,
+      normalizedAxis,
+      outerSize
+    );
 
-    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-      let sumSqDiff = 0;
-      const meanRe = meanComplex[outerIdx * 2]!;
-      const meanIm = meanComplex[outerIdx * 2 + 1]!;
+    if (isComplexDType(dtype)) {
+      // Complex variance along axis: Var(X) = E[|X - μ|²]
+      const complexData = data as Float64Array | Float32Array;
+      const meanComplex = meanData as Float64Array | Float32Array;
 
-      let bufIdx = baseOffsets[outerIdx]!;
-      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-        const re = complexData[bufIdx * 2]!;
-        const im = complexData[bufIdx * 2 + 1]!;
-        // |z - μ|² = (re - μ.re)² + (im - μ.im)²
-        const diffRe = re - meanRe;
-        const diffIm = im - meanIm;
-        sumSqDiff += diffRe * diffRe + diffIm * diffIm;
-        bufIdx += axisStr;
+      for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+        let sumSqDiff = 0;
+        const meanRe = meanComplex[outerIdx * 2]!;
+        const meanIm = meanComplex[outerIdx * 2 + 1]!;
+
+        let bufIdx = baseOffsets[outerIdx]!;
+        for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+          const re = complexData[bufIdx * 2]!;
+          const im = complexData[bufIdx * 2 + 1]!;
+          // |z - μ|² = (re - μ.re)² + (im - μ.im)²
+          const diffRe = re - meanRe;
+          const diffIm = im - meanIm;
+          sumSqDiff += diffRe * diffRe + diffIm * diffIm;
+          bufIdx += axisStr;
+        }
+
+        resultData[outerIdx] = sumSqDiff / (axisSize - ddof);
       }
-
-      resultData[outerIdx] = sumSqDiff / (axisSize - ddof);
-    }
-  } else {
-    // Real variance for each position
-    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-      let sumSqDiff = 0;
-      const meanVal = Number(meanData[outerIdx]!);
-
-      let bufIdx = baseOffsets[outerIdx]!;
-      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-        const diff = Number(data[bufIdx]!) - meanVal;
-        sumSqDiff += diff * diff;
-        bufIdx += axisStr;
+    } else {
+      const acc = getFloatAcc(dtype);
+      if (acc) {
+        // float16/float32: accumulate in native precision, store in input dtype
+        result.dispose(); // won't use the float64 result buffer
+        const outResult = ArrayStorage.empty(Array.from(outputShape), dtype);
+        const outData = outResult.data;
+        for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+          acc[0] = 0;
+          const meanVal = Number(meanData[outerIdx]!);
+          let bufIdx = baseOffsets[outerIdx]!;
+          for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+            const diff = Number(data[bufIdx]!) - meanVal;
+            acc[0] += diff * diff;
+            bufIdx += axisStr;
+          }
+          acc[0] /= axisSize - ddof;
+          (outData as Float16Array)[outerIdx] = acc[0]!;
+        }
+        return outResult;
       }
+      // Real variance for each position (float64)
+      for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+        let sumSqDiff = 0;
+        const meanVal = Number(meanData[outerIdx]!);
 
-      resultData[outerIdx] = sumSqDiff / (axisSize - ddof);
+        let bufIdx = baseOffsets[outerIdx]!;
+        for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+          const diff = Number(data[bufIdx]!) - meanVal;
+          sumSqDiff += diff * diff;
+          bufIdx += axisStr;
+        }
+
+        resultData[outerIdx] = sumSqDiff / (axisSize - ddof);
+      }
     }
+
+    return result;
+  } finally {
+    meanArray.dispose();
   }
-
-  return result;
 }
 
 /**
@@ -1544,6 +2037,12 @@ export function std(
   ddof: number = 0,
   keepdims: boolean = false
 ): ArrayStorage | number {
+  // WASM fast path for full-array std (ddof=0 only — WASM kernel uses population std)
+  if (axis === undefined && ddof === 0 && !keepdims) {
+    const wasmResult = wasmReduceStd(storage);
+    if (wasmResult !== null) return wasmResult;
+  }
+
   // variance() handles complex arrays - returns real values
   const varResult = variance(storage, axis, ddof, keepdims);
 
@@ -1552,15 +2051,19 @@ export function std(
   }
 
   // Apply sqrt element-wise
-  const result = ArrayStorage.zeros(Array.from(varResult.shape), 'float64');
-  const varData = varResult.data;
-  const resultData = result.data;
+  try {
+    const result = ArrayStorage.zeros(Array.from(varResult.shape), 'float64');
+    const varData = varResult.data;
+    const resultData = result.data;
 
-  for (let i = 0; i < varData.length; i++) {
-    resultData[i] = Math.sqrt(Number(varData[i]!));
+    for (let i = 0; i < varData.length; i++) {
+      resultData[i] = Math.sqrt(Number(varData[i]!));
+    }
+
+    return result;
+  } finally {
+    varResult.dispose();
   }
-
-  return result;
 }
 
 /**
@@ -1579,8 +2082,32 @@ export function all(
   const inputStrides = storage.strides;
   const contiguous = storage.isCContiguous;
 
+  const isComplex = isComplexDType(storage.dtype);
+
   if (axis === undefined) {
+    // WASM fast path for full-array all
+    const wasmAll = wasmReduceAll(storage);
+    if (wasmAll !== null) return wasmAll === 1;
+
     // Test all elements
+    if (isComplex) {
+      // Complex: element is truthy if re != 0 OR im != 0
+      if (contiguous) {
+        const complexData = data as Float64Array | Float32Array;
+        for (let i = 0; i < size; i++) {
+          const re = complexData[(off + i) * 2]!;
+          const im = complexData[(off + i) * 2 + 1]!;
+          if (re === 0 && im === 0) return false;
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          const val = storage.iget(i) as Complex;
+          if (val.re === 0 && val.im === 0) return false;
+        }
+      }
+      return true;
+    }
+
     if (contiguous) {
       for (let i = 0; i < size; i++) {
         if (!data[off + i]) {
@@ -1632,17 +2159,35 @@ export function all(
     outerSize
   );
 
-  for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-    let allTrue = true;
-    let bufIdx = baseOffsets[outerIdx]!;
-    for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-      if (!data[bufIdx]) {
-        allTrue = false;
-        break;
+  if (isComplex) {
+    const complexData = data as Float64Array | Float32Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let allTrue = true;
+      let bufIdx = baseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        const re = complexData[bufIdx * 2]!;
+        const im = complexData[bufIdx * 2 + 1]!;
+        if (re === 0 && im === 0) {
+          allTrue = false;
+          break;
+        }
+        bufIdx += axisStr;
       }
-      bufIdx += axisStr;
+      resultData[outerIdx] = allTrue ? 1 : 0;
     }
-    resultData[outerIdx] = allTrue ? 1 : 0;
+  } else {
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let allTrue = true;
+      let bufIdx = baseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        if (!data[bufIdx]) {
+          allTrue = false;
+          break;
+        }
+        bufIdx += axisStr;
+      }
+      resultData[outerIdx] = allTrue ? 1 : 0;
+    }
   }
 
   // Handle keepdims
@@ -1671,8 +2216,32 @@ export function any(
   const inputStrides = storage.strides;
   const contiguous = storage.isCContiguous;
 
+  const isComplex = isComplexDType(storage.dtype);
+
   if (axis === undefined) {
+    // WASM fast path for full-array any
+    const wasmAny = wasmReduceAny(storage);
+    if (wasmAny !== null) return wasmAny === 1;
+
     // Test all elements
+    if (isComplex) {
+      // Complex: element is truthy if re != 0 OR im != 0
+      if (contiguous) {
+        const complexData = data as Float64Array | Float32Array;
+        for (let i = 0; i < size; i++) {
+          const re = complexData[(off + i) * 2]!;
+          const im = complexData[(off + i) * 2 + 1]!;
+          if (re !== 0 || im !== 0) return true;
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          const val = storage.iget(i) as Complex;
+          if (val.re !== 0 || val.im !== 0) return true;
+        }
+      }
+      return false;
+    }
+
     if (contiguous) {
       for (let i = 0; i < size; i++) {
         if (data[off + i]) {
@@ -1724,17 +2293,35 @@ export function any(
     outerSize
   );
 
-  for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-    let anyTrue = false;
-    let bufIdx = baseOffsets[outerIdx]!;
-    for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-      if (data[bufIdx]) {
-        anyTrue = true;
-        break;
+  if (isComplex) {
+    const complexData = data as Float64Array | Float32Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let anyTrue = false;
+      let bufIdx = baseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        const re = complexData[bufIdx * 2]!;
+        const im = complexData[bufIdx * 2 + 1]!;
+        if (re !== 0 || im !== 0) {
+          anyTrue = true;
+          break;
+        }
+        bufIdx += axisStr;
       }
-      bufIdx += axisStr;
+      resultData[outerIdx] = anyTrue ? 1 : 0;
     }
-    resultData[outerIdx] = anyTrue ? 1 : 0;
+  } else {
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let anyTrue = false;
+      let bufIdx = baseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        if (data[bufIdx]) {
+          anyTrue = true;
+          break;
+        }
+        bufIdx += axisStr;
+      }
+      resultData[outerIdx] = anyTrue ? 1 : 0;
+    }
   }
 
   // Handle keepdims
@@ -1846,7 +2433,64 @@ export function cumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
   if (axis === undefined) {
     // Flatten and cumsum
     const size = storage.size;
-    const resultData = new Float64Array(size);
+    const acc = getFloatAcc(dtype);
+    if (acc) {
+      // float16/float32: accumulate and store in the input dtype to match NumPy
+      const result = ArrayStorage.empty([size], dtype);
+      const resultData = result.data;
+      acc[0] = 0;
+      if (contiguous) {
+        for (let i = 0; i < size; i++) {
+          acc[0] += Number(data[off + i]);
+          resultData[i] = acc[0]!;
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          acc[0] += Number(storage.iget(i));
+          resultData[i] = acc[0]!;
+        }
+      }
+      return result;
+    }
+    const accumDtype = reductionAccumDtype(dtype);
+    if (isBigIntDType(dtype)) {
+      // Input is already BigInt (int64/uint64) — must use BigInt arithmetic
+      const result = ArrayStorage.empty([size], accumDtype);
+      const resultData = result.data as BigInt64Array | BigUint64Array;
+      let sum = 0n;
+      if (contiguous) {
+        for (let i = 0; i < size; i++) {
+          sum += data[off + i] as bigint;
+          resultData[i] = sum;
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          sum += storage.iget(i) as bigint;
+          resultData[i] = sum;
+        }
+      }
+      return result;
+    }
+    if (isBigIntDType(accumDtype)) {
+      // Non-bigint input promoted to int64/uint64 output — accumulate as Number (fast)
+      const result = ArrayStorage.empty([size], accumDtype);
+      const resultData = result.data as BigInt64Array | BigUint64Array;
+      let sum = 0;
+      if (contiguous) {
+        for (let i = 0; i < size; i++) {
+          sum += data[off + i] as number;
+          resultData[i] = BigInt(sum);
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          sum += Number(storage.iget(i));
+          resultData[i] = BigInt(sum);
+        }
+      }
+      return result;
+    }
+    const result = ArrayStorage.empty([size], accumDtype);
+    const resultData = result.data as Float64Array;
     let sum = 0;
     if (contiguous) {
       for (let i = 0; i < size; i++) {
@@ -1859,7 +2503,7 @@ export function cumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
         resultData[i] = sum;
       }
     }
-    return ArrayStorage.fromData(resultData, [size], 'float64');
+    return result;
   }
 
   // Normalize axis
@@ -1871,8 +2515,11 @@ export function cumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
     throw new Error(`axis ${axis} is out of bounds for array of dimension ${ndim}`);
   }
 
-  // Create result with same shape
-  const resultData = new Float64Array(storage.size);
+  // Create result with same shape, using NumPy accumulation dtype
+  const axisAcc = getFloatAcc(dtype);
+  const outDtype2 = axisAcc ? dtype : reductionAccumDtype(dtype);
+  const result = ArrayStorage.empty([...shape], outDtype2);
+  const resultData = result.data;
   const axisSize = shape[normalizedAxis]!;
 
   // Precompute offsets for outer iteration
@@ -1895,19 +2542,61 @@ export function cumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
   );
 
   // Perform cumsum along axis
-  for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-    let inIdx = inBase[outerIdx]!;
-    let outIdx = outBase[outerIdx]!;
-    let sum = 0;
-    for (let k = 0; k < axisSize; k++) {
-      sum += Number(data[inIdx]);
-      resultData[outIdx] = sum;
-      inIdx += inStride;
-      outIdx += outStride;
+  if (axisAcc) {
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      axisAcc[0] = 0;
+      for (let k = 0; k < axisSize; k++) {
+        axisAcc[0] += Number(data[inIdx]);
+        resultData[outIdx] = axisAcc[0]!;
+        inIdx += inStride;
+        outIdx += outStride;
+      }
+    }
+  } else if (isBigIntDType(dtype)) {
+    // Input is already BigInt — use BigInt arithmetic
+    const bigResultData = resultData as unknown as BigInt64Array | BigUint64Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      let sum = 0n;
+      for (let k = 0; k < axisSize; k++) {
+        sum += data[inIdx] as bigint;
+        bigResultData[outIdx] = sum;
+        inIdx += inStride;
+        outIdx += outStride;
+      }
+    }
+  } else if (isBigIntDType(outDtype2)) {
+    // Non-bigint input promoted to int64/uint64 output — accumulate as Number
+    const bigResultData = resultData as unknown as BigInt64Array | BigUint64Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      let sum = 0;
+      for (let k = 0; k < axisSize; k++) {
+        sum += data[inIdx] as number;
+        bigResultData[outIdx] = BigInt(sum);
+        inIdx += inStride;
+        outIdx += outStride;
+      }
+    }
+  } else {
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      let sum = 0;
+      for (let k = 0; k < axisSize; k++) {
+        sum += Number(data[inIdx]);
+        resultData[outIdx] = sum;
+        inIdx += inStride;
+        outIdx += outStride;
+      }
     }
   }
 
-  return ArrayStorage.fromData(resultData, [...shape], 'float64');
+  return result;
 }
 
 /**
@@ -2023,7 +2712,45 @@ export function cumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
   if (axis === undefined) {
     // Flatten and cumprod
     const size = storage.size;
-    const resultData = new Float64Array(size);
+    const accumDtype = reductionAccumDtype(dtype);
+    if (isBigIntDType(dtype)) {
+      // Input is already BigInt (int64/uint64) — must use BigInt arithmetic
+      const result = ArrayStorage.empty([size], accumDtype);
+      const resultData = result.data as BigInt64Array | BigUint64Array;
+      let prod = 1n;
+      if (contiguous) {
+        for (let i = 0; i < size; i++) {
+          prod *= data[off + i] as bigint;
+          resultData[i] = prod;
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          prod *= storage.iget(i) as bigint;
+          resultData[i] = prod;
+        }
+      }
+      return result;
+    }
+    if (isBigIntDType(accumDtype)) {
+      // Non-bigint input promoted to int64/uint64 output — accumulate as Number (fast)
+      const result = ArrayStorage.empty([size], accumDtype);
+      const resultData = result.data as BigInt64Array | BigUint64Array;
+      let prod = 1;
+      if (contiguous) {
+        for (let i = 0; i < size; i++) {
+          prod *= data[off + i] as number;
+          resultData[i] = BigInt(prod);
+        }
+      } else {
+        for (let i = 0; i < size; i++) {
+          prod *= Number(storage.iget(i));
+          resultData[i] = BigInt(prod);
+        }
+      }
+      return result;
+    }
+    const result = ArrayStorage.empty([size], accumDtype);
+    const resultData = result.data as Float64Array;
     let prod = 1;
     if (contiguous) {
       for (let i = 0; i < size; i++) {
@@ -2036,7 +2763,7 @@ export function cumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
         resultData[i] = prod;
       }
     }
-    return ArrayStorage.fromData(resultData, [size], 'float64');
+    return result;
   }
 
   // Normalize axis
@@ -2049,7 +2776,9 @@ export function cumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
   }
 
   // Create result with same shape
-  const resultData = new Float64Array(storage.size);
+  const cumprodAccumDtype = reductionAccumDtype(dtype);
+  const result = ArrayStorage.empty([...shape], cumprodAccumDtype);
+  const resultData = result.data;
   const axisSize = shape[normalizedAxis]!;
 
   // Precompute offsets for outer iteration
@@ -2072,19 +2801,49 @@ export function cumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
   );
 
   // Perform cumprod along axis
-  for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-    let inIdx = inBase[outerIdx]!;
-    let outIdx = outBase[outerIdx]!;
-    let prod = 1;
-    for (let k = 0; k < axisSize; k++) {
-      prod *= Number(data[inIdx]);
-      resultData[outIdx] = prod;
-      inIdx += inStride;
-      outIdx += outStride;
+  if (isBigIntDType(dtype)) {
+    // Input is already BigInt — use BigInt arithmetic
+    const bigResultData = resultData as unknown as BigInt64Array | BigUint64Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      let prod = 1n;
+      for (let k = 0; k < axisSize; k++) {
+        prod *= data[inIdx] as bigint;
+        bigResultData[outIdx] = prod;
+        inIdx += inStride;
+        outIdx += outStride;
+      }
+    }
+  } else if (isBigIntDType(cumprodAccumDtype)) {
+    // Non-bigint input promoted to int64/uint64 output — accumulate as Number
+    const bigResultData = resultData as unknown as BigInt64Array | BigUint64Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      let prod = 1;
+      for (let k = 0; k < axisSize; k++) {
+        prod *= data[inIdx] as number;
+        bigResultData[outIdx] = BigInt(prod);
+        inIdx += inStride;
+        outIdx += outStride;
+      }
+    }
+  } else {
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      let inIdx = inBase[outerIdx]!;
+      let outIdx = outBase[outerIdx]!;
+      let prod = 1;
+      for (let k = 0; k < axisSize; k++) {
+        prod *= Number(data[inIdx]);
+        resultData[outIdx] = prod;
+        inIdx += inStride;
+        outIdx += outStride;
+      }
     }
   }
 
-  return ArrayStorage.fromData(resultData, [...shape], 'float64');
+  return result;
 }
 
 /**
@@ -2096,6 +2855,13 @@ export function ptp(
   keepdims: boolean = false
 ): ArrayStorage | number | Complex {
   const dtype = storage.dtype;
+
+  // NumPy rejects bool ptp: subtract is not defined for booleans
+  if (dtype === 'bool') {
+    throw new TypeError(
+      `ufunc 'subtract' not supported for boolean dtype. The '-' operator is not supported for booleans, use 'bitwise_xor' instead.`
+    );
+  }
 
   // Complex ptp: max - min using lexicographic ordering
   if (isComplexDType(dtype)) {
@@ -2109,16 +2875,22 @@ export function ptp(
     // Both are arrays, subtract element-wise
     const maxStorage = maxResult as ArrayStorage;
     const minStorage = minResult as ArrayStorage;
-    const maxData = maxStorage.data as Float64Array | Float32Array;
-    const minData = minStorage.data as Float64Array | Float32Array;
-    const resultData = new Float64Array(maxStorage.size * 2);
+    try {
+      const maxData = maxStorage.data as Float64Array | Float32Array;
+      const minData = minStorage.data as Float64Array | Float32Array;
+      const result = ArrayStorage.empty([...maxStorage.shape], dtype);
+      const resultData = result.data as Float64Array;
 
-    for (let i = 0; i < maxStorage.size; i++) {
-      resultData[i * 2] = maxData[i * 2]! - minData[i * 2]!;
-      resultData[i * 2 + 1] = maxData[i * 2 + 1]! - minData[i * 2 + 1]!;
+      for (let i = 0; i < maxStorage.size; i++) {
+        resultData[i * 2] = maxData[i * 2]! - minData[i * 2]!;
+        resultData[i * 2 + 1] = maxData[i * 2 + 1]! - minData[i * 2 + 1]!;
+      }
+
+      return result;
+    } finally {
+      maxStorage.dispose();
+      minStorage.dispose();
     }
-
-    return ArrayStorage.fromData(resultData, [...maxStorage.shape], dtype);
   }
 
   const maxResult = max(storage, axis, keepdims);
@@ -2136,8 +2908,12 @@ export function ptp(
       dtype === 'uint32'
     ) {
       const wrap = ArrayStorage.zeros([1], dtype);
-      wrap.iset(0, diff);
-      return Number(wrap.iget(0));
+      try {
+        wrap.iset(0, diff);
+        return Number(wrap.iget(0));
+      } finally {
+        wrap.dispose();
+      }
     }
     return diff;
   }
@@ -2145,13 +2921,136 @@ export function ptp(
   // Both are arrays, subtract element-wise — use input dtype for wrapping (matching NumPy)
   const maxStorage = maxResult as ArrayStorage;
   const minStorage = minResult as ArrayStorage;
-  const maxData = maxStorage.data;
-  const minData = minStorage.data;
-  const result = ArrayStorage.zeros([...maxStorage.shape], dtype);
-  const resultData = result.data;
+  try {
+    const maxData = maxStorage.data;
+    const minData = minStorage.data;
+    const result = ArrayStorage.zeros([...maxStorage.shape], dtype);
+    const resultData = result.data;
 
-  for (let i = 0; i < maxStorage.size; i++) {
-    resultData[i] = Number(maxData[i]) - Number(minData[i]);
+    for (let i = 0; i < maxStorage.size; i++) {
+      resultData[i] = Number(maxData[i]) - Number(minData[i]);
+    }
+
+    return result;
+  } finally {
+    maxStorage.dispose();
+    minStorage.dispose();
+  }
+}
+
+/**
+ * Complex median helper: sorts complex values lexicographically (real first,
+ * then imaginary), takes the middle element(s) and averages if even count.
+ * TODO: move this to WASM
+ */
+function _complexMedian(
+  storage: ArrayStorage,
+  axis: number | undefined,
+  keepdims: boolean,
+  dropNaN: boolean
+): ArrayStorage | number | Complex {
+  const dtype = storage.dtype;
+  const shape = storage.shape;
+  const ndim = shape.length;
+
+  // Scalar reduction (no axis or 1D)
+  if (axis === undefined || ndim === 1) {
+    // Collect all complex values
+    const size = storage.size;
+    const pairs: [number, number][] = [];
+    if (storage.isCContiguous) {
+      const srcData = storage.data as Float64Array | Float32Array;
+      const off = storage.offset;
+      for (let i = 0; i < size; i++) {
+        const re = srcData[(off + i) * 2]!;
+        const im = srcData[(off + i) * 2 + 1]!;
+        if (dropNaN && (isNaN(re) || isNaN(im))) continue;
+        pairs.push([re, im]);
+      }
+    } else {
+      for (let i = 0; i < size; i++) {
+        const val = storage.iget(i) as Complex;
+        if (dropNaN && (isNaN(val.re) || isNaN(val.im))) continue;
+        pairs.push([val.re, val.im]);
+      }
+    }
+
+    // Sort lexicographically (real first, then imaginary)
+    pairs.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+
+    const n = pairs.length;
+    if (n === 0) return new Complex(NaN, NaN);
+
+    const mid = Math.floor(n / 2);
+    if (n % 2 === 1) {
+      return new Complex(pairs[mid]![0], pairs[mid]![1]);
+    }
+    // Average of two middle elements
+    return new Complex(
+      (pairs[mid - 1]![0] + pairs[mid]![0]) / 2,
+      (pairs[mid - 1]![1] + pairs[mid]![1]) / 2
+    );
+  }
+
+  // Axis reduction
+  let normalizedAxis = axis;
+  if (normalizedAxis < 0) normalizedAxis += ndim;
+  if (normalizedAxis < 0 || normalizedAxis >= ndim) {
+    throw new Error(`axis ${axis} is out of bounds for array of dimension ${ndim}`);
+  }
+
+  const outputShape = Array.from(shape).filter((_, i) => i !== normalizedAxis);
+  if (outputShape.length === 0) {
+    // 1D input reduced to scalar — recurse with axis=undefined to use the flat path
+    const scalar = _complexMedian(storage, undefined, false, dropNaN);
+    if (!keepdims) return scalar;
+    return wrapScalarKeepdims(scalar as number, ndim, dtype);
+  }
+
+  const outerSize = outputShape.reduce((a, b) => a * b, 1);
+  const axisSize = shape[normalizedAxis]!;
+  const result = ArrayStorage.empty(outputShape, dtype);
+  const resultData = result.data as Float64Array | Float32Array;
+
+  // For each output position, gather the axis slice, sort, and take median
+  const innerStride = Array.from(shape)
+    .slice(normalizedAxis + 1)
+    .reduce((a, b) => a * b, 1);
+  const outerStride = axisSize * innerStride;
+
+  for (let outer = 0; outer < outerSize; outer++) {
+    const outerIdx = Math.floor(outer / innerStride);
+    const innerIdx = outer % innerStride;
+    const baseOffset = outerIdx * outerStride + innerIdx;
+
+    const pairs: [number, number][] = [];
+    for (let k = 0; k < axisSize; k++) {
+      const flatIdx = baseOffset + k * innerStride;
+      const val = storage.iget(flatIdx) as Complex;
+      if (dropNaN && (isNaN(val.re) || isNaN(val.im))) continue;
+      pairs.push([val.re, val.im]);
+    }
+
+    pairs.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+
+    const n = pairs.length;
+    const mid = Math.floor(n / 2);
+    if (n === 0) {
+      resultData[outer * 2] = NaN;
+      resultData[outer * 2 + 1] = NaN;
+    } else if (n % 2 === 1) {
+      resultData[outer * 2] = pairs[mid]![0];
+      resultData[outer * 2 + 1] = pairs[mid]![1];
+    } else {
+      resultData[outer * 2] = (pairs[mid - 1]![0] + pairs[mid]![0]) / 2;
+      resultData[outer * 2 + 1] = (pairs[mid - 1]![1] + pairs[mid]![1]) / 2;
+    }
+  }
+
+  if (keepdims) {
+    const kdShape = Array.from(shape);
+    kdShape[normalizedAxis] = 1;
+    return ArrayStorage.fromData(result.data, kdShape, dtype);
   }
 
   return result;
@@ -2164,7 +3063,31 @@ export function median(
   storage: ArrayStorage,
   axis?: number,
   keepdims: boolean = false
-): ArrayStorage | number {
+): ArrayStorage | number | Complex {
+  // Bool median: promote to float64 first (NumPy median succeeds for bool,
+  // even though quantile rejects bool due to subtract)
+  if (storage.dtype === 'bool') {
+    const f64 = ArrayStorage.empty(Array.from(storage.shape), 'float64');
+    const srcData = storage.data;
+    const dstData = f64.data as Float64Array;
+    const off = storage.offset;
+    if (storage.isCContiguous) {
+      for (let i = 0; i < storage.size; i++) dstData[i] = Number(srcData[off + i]);
+    } else {
+      for (let i = 0; i < storage.size; i++) dstData[i] = Number(storage.iget(i));
+    }
+    try {
+      return quantile(f64, 0.5, axis, keepdims);
+    } finally {
+      f64.dispose();
+    }
+  }
+
+  // Complex median: sort lexicographically, take middle element(s)
+  if (isComplexDType(storage.dtype)) {
+    return _complexMedian(storage, axis, keepdims, false);
+  }
+
   return quantile(storage, 0.5, axis, keepdims);
 }
 
@@ -2190,6 +3113,12 @@ export function quantile(
   keepdims: boolean = false
 ): ArrayStorage | number {
   throwIfComplex(storage.dtype, 'quantile', 'Complex numbers are not orderable.');
+  // NumPy rejects bool quantile: linear interpolation requires subtract, unsupported for bool
+  if (storage.dtype === 'bool') {
+    throw new TypeError(
+      `ufunc 'subtract' not supported for boolean dtype. The '-' operator is not supported for booleans, use 'bitwise_xor' instead.`
+    );
+  }
   if (q < 0 || q > 1) {
     throw new Error('Quantile must be between 0 and 1');
   }
@@ -2201,6 +3130,10 @@ export function quantile(
   const inputStrides = storage.strides;
 
   if (axis === undefined) {
+    // WASM fast path for full-array quantile
+    const wasmQ = wasmReduceQuantile(storage, q);
+    if (wasmQ !== null) return wasmQ;
+
     // Compute quantile over all elements
     const values: number[] = [];
     const contiguous = storage.isCContiguous;
@@ -2248,9 +3181,45 @@ export function quantile(
     return out;
   }
 
-  const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Float64Array(outerSize);
+
+  // WASM fast path for strided quantile
+  if (storage.isCContiguous && !isComplexDType(storage.dtype)) {
+    const wasmOuter = shape.slice(0, normalizedAxis).reduce((a, b) => a * b, 1);
+    const innerSize = shape.slice(normalizedAxis + 1).reduce((a, b) => a * b, 1);
+    const wasmResult = wasmReduceQuantileStrided(storage, wasmOuter, axisSize, innerSize, q);
+    if (wasmResult) {
+      if (keepdims) {
+        const keepdimsShape = [...shape];
+        keepdimsShape[normalizedAxis] = 1;
+        const shared = ArrayStorage.fromDataShared(
+          wasmResult.data,
+          keepdimsShape,
+          'float64',
+          computeStrides(keepdimsShape),
+          0,
+          wasmResult.wasmRegion
+        );
+        wasmResult.dispose();
+        return shared;
+      }
+      // Reshape to outputShape
+      const reshaped = ArrayStorage.fromDataShared(
+        wasmResult.data,
+        outputShape,
+        'float64',
+        computeStrides(outputShape),
+        0,
+        wasmResult.wasmRegion
+      );
+      wasmResult.dispose();
+      return reshaped;
+    }
+  }
+
+  const outerSize = outputShape.reduce((a, b) => a * b, 1);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -2260,17 +3229,20 @@ export function quantile(
     outerSize
   );
 
+  // Reuse a single typed array for sorting — avoids per-column JS array allocation
+  const sortBuf = new Float64Array(axisSize);
+
   for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
-    // Collect values along axis
-    const values: number[] = [];
+    // Collect values along axis into reusable buffer
     let bufIdx = baseOffsets[outerIdx]!;
     for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
-      values.push(Number(data[bufIdx]));
+      sortBuf[axisIdx] = Number(data[bufIdx]);
       bufIdx += axisStr;
     }
-    values.sort((a, b) => a - b);
+    sortBuf.sort(); // Float64Array.sort() — no comparator needed, handles NaN
 
-    const n = values.length;
+    const n = axisSize;
+    const values = sortBuf;
     const idx = q * (n - 1);
     const lower = Math.floor(idx);
     const upper = Math.ceil(idx);
@@ -2283,8 +3255,6 @@ export function quantile(
       resultData[outerIdx] = values[lower]! * (1 - frac) + values[upper]! * frac;
     }
   }
-
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
   if (keepdims) {
     const keepdimsShape = [...shape];
@@ -2441,7 +3411,7 @@ export function average(
       }
     }
 
-    return sumWeights === 0 ? NaN : sumWeightedValues / sumWeights;
+    return sumWeights === 0 ? NaN : roundToDtype(sumWeightedValues / sumWeights, dtype);
   }
 
   // Normalize axis
@@ -2464,7 +3434,8 @@ export function average(
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
   const weightData = weights.data;
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -2488,8 +3459,6 @@ export function average(
 
     resultData[outerIdx] = sumWeights === 0 ? NaN : sumWeightedValues / sumWeights;
   }
-
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
   if (keepdims) {
     const keepdimsShape = [...shape];
@@ -2527,7 +3496,16 @@ export function nansum(
   const off = storage.offset;
   const inputStrides = storage.strides;
 
+  // Integer types can't have NaN — delegate to regular sum (which has WASM)
+  if (!isComplex && !isFloatDType(dtype)) {
+    return sum(storage, axis, keepdims);
+  }
+
   if (axis === undefined) {
+    // WASM fast path for float nansum
+    const wasmResult = wasmReduceNansum(storage);
+    if (wasmResult !== null) return wasmResult;
+
     if (isComplex) {
       const complexData = data as Float64Array | Float32Array;
       let totalRe = 0;
@@ -2554,6 +3532,28 @@ export function nansum(
         }
       }
       return new Complex(totalRe, totalIm);
+    }
+
+    const acc = getFloatAcc(dtype as DType);
+    if (acc) {
+      acc[0] = 0;
+      const contiguous = storage.isCContiguous;
+      if (contiguous) {
+        for (let i = 0; i < storage.size; i++) {
+          const val = Number(data[off + i]);
+          if (!isNaN(val)) {
+            acc[0] += val;
+          }
+        }
+      } else {
+        for (let i = 0; i < storage.size; i++) {
+          const val = Number(storage.iget(i));
+          if (!isNaN(val)) {
+            acc[0] += val;
+          }
+        }
+      }
+      return acc[0]!;
     }
 
     let total = 0;
@@ -2605,7 +3605,8 @@ export function nansum(
 
   if (isComplex) {
     const complexData = data as Float64Array | Float32Array;
-    const resultData = new Float64Array(outerSize * 2);
+    const result = ArrayStorage.empty(outputShape, dtype);
+    const resultData = result.data as Float64Array;
 
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
       let totalRe = 0;
@@ -2629,10 +3630,11 @@ export function nansum(
       keepdimsShape[normalizedAxis] = 1;
       return ArrayStorage.fromData(resultData, keepdimsShape, dtype);
     }
-    return ArrayStorage.fromData(resultData, outputShape, dtype);
+    return result;
   }
 
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
     let total = 0;
@@ -2646,8 +3648,6 @@ export function nansum(
     }
     resultData[outerIdx] = total;
   }
-
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
   if (keepdims) {
     const keepdimsShape = [...shape];
@@ -2668,6 +3668,12 @@ export function nanprod(
 ): ArrayStorage | number | Complex {
   const dtype = storage.dtype;
   const isComplex = isComplexDType(dtype);
+
+  // Integer types can't have NaN — delegate to regular prod (which has WASM)
+  if (!isComplex && !isFloatDType(dtype)) {
+    return prod(storage, axis, keepdims);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -2756,7 +3762,8 @@ export function nanprod(
 
   if (isComplex) {
     const complexData = data as Float64Array | Float32Array;
-    const resultData = new Float64Array(outerSize * 2);
+    const result = ArrayStorage.empty(outputShape, dtype);
+    const resultData = result.data as Float64Array;
 
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
       let totalRe = 1;
@@ -2782,10 +3789,11 @@ export function nanprod(
       keepdimsShape[normalizedAxis] = 1;
       return ArrayStorage.fromData(resultData, keepdimsShape, dtype);
     }
-    return ArrayStorage.fromData(resultData, outputShape, dtype);
+    return result;
   }
 
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
     let total = 1;
@@ -2799,8 +3807,6 @@ export function nanprod(
     }
     resultData[outerIdx] = total;
   }
-
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
   if (keepdims) {
     const keepdimsShape = [...shape];
@@ -2821,6 +3827,12 @@ export function nanmean(
 ): ArrayStorage | number | Complex {
   const dtype = storage.dtype;
   const isComplex = isComplexDType(dtype);
+
+  // Integer types can't have NaN — delegate to regular mean (which has WASM)
+  if (!isComplex && !isFloatDType(dtype)) {
+    return mean(storage, axis, keepdims);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -2859,9 +3871,34 @@ export function nanmean(
       return count === 0 ? new Complex(NaN, NaN) : new Complex(totalRe / count, totalIm / count);
     }
 
-    let total = 0;
+    // nanmean accumulates in the input dtype's precision (like NumPy)
+    const acc = getFloatAcc(dtype as DType);
     let count = 0;
     const contiguous = storage.isCContiguous;
+    if (acc) {
+      acc[0] = 0;
+      if (contiguous) {
+        for (let i = 0; i < storage.size; i++) {
+          const val = Number(data[off + i]);
+          if (!isNaN(val)) {
+            acc[0] += val;
+            count++;
+          }
+        }
+      } else {
+        for (let i = 0; i < storage.size; i++) {
+          const val = Number(storage.iget(i));
+          if (!isNaN(val)) {
+            acc[0] += val;
+            count++;
+          }
+        }
+      }
+      if (count === 0) return NaN;
+      acc[0] /= count;
+      return acc[0]!;
+    }
+    let total = 0;
     if (contiguous) {
       for (let i = 0; i < storage.size; i++) {
         const val = Number(data[off + i]);
@@ -2911,7 +3948,8 @@ export function nanmean(
 
   if (isComplex) {
     const complexData = data as Float64Array | Float32Array;
-    const resultData = new Float64Array(outerSize * 2);
+    const result = ArrayStorage.empty(outputShape, dtype);
+    const resultData = result.data as Float64Array;
 
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
       let totalRe = 0;
@@ -2942,10 +3980,11 @@ export function nanmean(
       keepdimsShape[normalizedAxis] = 1;
       return ArrayStorage.fromData(resultData, keepdimsShape, dtype);
     }
-    return ArrayStorage.fromData(resultData, outputShape, dtype);
+    return result;
   }
 
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
     let total = 0;
@@ -2961,8 +4000,6 @@ export function nanmean(
     }
     resultData[outerIdx] = count === 0 ? NaN : total / count;
   }
-
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
   if (keepdims) {
     const keepdimsShape = [...shape];
@@ -2983,6 +4020,12 @@ export function nanvar(
   keepdims: boolean = false
 ): ArrayStorage | number {
   const dtype = storage.dtype as DType;
+
+  // Integer types can't have NaN — delegate to regular variance (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return variance(storage, axis, ddof, keepdims);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -3071,7 +4114,8 @@ export function nanvar(
 
     const outerSize = outputShape.reduce((a, b) => a * b, 1);
     const axisSize = shape[normalizedAxis]!;
-    const resultData = new Float64Array(outerSize);
+    const result = ArrayStorage.empty(outputShape, 'float64');
+    const resultData = result.data as Float64Array;
 
     const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
       shape,
@@ -3121,8 +4165,6 @@ export function nanvar(
       }
       resultData[outerIdx] = sumSq / (count - ddof);
     }
-
-    const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
     if (keepdims) {
       const keepdimsShape = [...shape];
@@ -3197,7 +4239,8 @@ export function nanvar(
 
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -3241,8 +4284,6 @@ export function nanvar(
     resultData[outerIdx] = sumSq / (count - ddof);
   }
 
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
-
   if (keepdims) {
     const keepdimsShape = [...shape];
     keepdimsShape[normalizedAxis] = 1;
@@ -3268,11 +4309,12 @@ export function nanstd(
     return Math.sqrt(varResult);
   }
   const varStorage = varResult as ArrayStorage;
-  const resultData = new Float64Array(varStorage.size);
+  const result = ArrayStorage.empty([...varStorage.shape], 'float64');
+  const resultData = result.data as Float64Array;
   for (let i = 0; i < varStorage.size; i++) {
     resultData[i] = Math.sqrt(Number(varStorage.data[i]));
   }
-  return ArrayStorage.fromData(resultData, [...varStorage.shape], 'float64');
+  return result;
 }
 
 /**
@@ -3289,6 +4331,11 @@ export function nanmin(
   const data = storage.data;
   const off = storage.offset;
   const inputStrides = storage.strides;
+
+  // Integer types can't have NaN — delegate to regular min (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return min(storage, axis, keepdims);
+  }
 
   // Complex nanmin uses lexicographic ordering, skipping NaN values
   if (isComplexDType(dtype)) {
@@ -3359,7 +4406,8 @@ export function nanmin(
 
     const outerSize = outputShape.reduce((a, b) => a * b, 1);
     const axisSize = shape[normalizedAxis]!;
-    const resultData = new Float64Array(outerSize * 2);
+    const result = ArrayStorage.empty(outputShape, dtype);
+    const resultData = result.data as Float64Array;
 
     const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
       shape,
@@ -3397,8 +4445,6 @@ export function nanmin(
       resultData[outerIdx * 2 + 1] = foundNonNaN ? minIm : NaN;
     }
 
-    const result = ArrayStorage.fromData(resultData, outputShape, dtype);
-
     if (keepdims) {
       const keepdimsShape = [...shape];
       keepdimsShape[normalizedAxis] = 1;
@@ -3409,6 +4455,10 @@ export function nanmin(
   }
 
   if (axis === undefined) {
+    // WASM fast path for full-array nanmin (non-complex)
+    const wasmResult = wasmReduceNanmin(storage);
+    if (wasmResult !== null) return wasmResult;
+
     let minVal = Infinity;
     const contiguous = storage.isCContiguous;
     if (contiguous) {
@@ -3445,9 +4495,12 @@ export function nanmin(
     return wrapScalarKeepdims(scalar, ndim, 'float64');
   }
 
+  // nanmin preserves input dtype (like NumPy)
+  const outDtype = isFloatDType(dtype) ? dtype : 'float64';
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, outDtype);
+  const resultData = result.data;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -3469,8 +4522,6 @@ export function nanmin(
     }
     resultData[outerIdx] = minVal === Infinity ? NaN : minVal;
   }
-
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
 
   if (keepdims) {
     const keepdimsShape = [...shape];
@@ -3495,6 +4546,11 @@ export function nanmax(
   const data = storage.data;
   const off = storage.offset;
   const inputStrides = storage.strides;
+
+  // Integer types can't have NaN — delegate to regular max (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return max(storage, axis, keepdims);
+  }
 
   // Complex nanmax uses lexicographic ordering, skipping NaN values
   if (isComplexDType(dtype)) {
@@ -3565,7 +4621,8 @@ export function nanmax(
 
     const outerSize = outputShape.reduce((a, b) => a * b, 1);
     const axisSize = shape[normalizedAxis]!;
-    const resultData = new Float64Array(outerSize * 2);
+    const result = ArrayStorage.empty(outputShape, dtype);
+    const resultData = result.data as Float64Array;
 
     const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
       shape,
@@ -3603,8 +4660,6 @@ export function nanmax(
       resultData[outerIdx * 2 + 1] = foundNonNaN ? maxIm : NaN;
     }
 
-    const result = ArrayStorage.fromData(resultData, outputShape, dtype);
-
     if (keepdims) {
       const keepdimsShape = [...shape];
       keepdimsShape[normalizedAxis] = 1;
@@ -3615,6 +4670,10 @@ export function nanmax(
   }
 
   if (axis === undefined) {
+    // WASM fast path for full-array nanmax (non-complex)
+    const wasmResult = wasmReduceNanmax(storage);
+    if (wasmResult !== null) return wasmResult;
+
     let maxVal = -Infinity;
     const contiguous = storage.isCContiguous;
     if (contiguous) {
@@ -3651,9 +4710,12 @@ export function nanmax(
     return wrapScalarKeepdims(scalar, ndim, 'float64');
   }
 
+  // nanmax preserves input dtype (like NumPy)
+  const outDtype = isFloatDType(dtype) ? dtype : 'float64';
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, outDtype);
+  const resultData = result.data;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -3676,8 +4738,6 @@ export function nanmax(
     resultData[outerIdx] = maxVal === -Infinity ? NaN : maxVal;
   }
 
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
-
   if (keepdims) {
     const keepdimsShape = [...shape];
     keepdimsShape[normalizedAxis] = 1;
@@ -3692,6 +4752,12 @@ export function nanmax(
  */
 export function nanargmin(storage: ArrayStorage, axis?: number): ArrayStorage | number {
   const dtype = storage.dtype as DType;
+
+  // Integer types can't have NaN — delegate to regular argmin (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return argmin(storage, axis);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -3748,7 +4814,8 @@ export function nanargmin(storage: ArrayStorage, axis?: number): ArrayStorage | 
 
     const outerSize = outputShape.reduce((a, b) => a * b, 1);
     const axisSize = shape[normalizedAxis]!;
-    const resultData = new Int32Array(outerSize);
+    const result = ArrayStorage.empty(outputShape, 'int32');
+    const resultData = result.data as Int32Array;
 
     const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
       shape,
@@ -3776,7 +4843,7 @@ export function nanargmin(storage: ArrayStorage, axis?: number): ArrayStorage | 
       resultData[outerIdx] = minIdx;
     }
 
-    return ArrayStorage.fromData(resultData, outputShape, 'int32');
+    return result;
   }
 
   // Non-complex path
@@ -3820,7 +4887,8 @@ export function nanargmin(storage: ArrayStorage, axis?: number): ArrayStorage | 
 
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Int32Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'int32');
+  const resultData = result.data as Int32Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -3845,7 +4913,7 @@ export function nanargmin(storage: ArrayStorage, axis?: number): ArrayStorage | 
     resultData[outerIdx] = minIdx;
   }
 
-  return ArrayStorage.fromData(resultData, outputShape, 'int32');
+  return result;
 }
 
 /**
@@ -3854,6 +4922,12 @@ export function nanargmin(storage: ArrayStorage, axis?: number): ArrayStorage | 
  */
 export function nanargmax(storage: ArrayStorage, axis?: number): ArrayStorage | number {
   const dtype = storage.dtype as DType;
+
+  // Integer types can't have NaN — delegate to regular argmax (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return argmax(storage, axis);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -3910,7 +4984,8 @@ export function nanargmax(storage: ArrayStorage, axis?: number): ArrayStorage | 
 
     const outerSize = outputShape.reduce((a, b) => a * b, 1);
     const axisSize = shape[normalizedAxis]!;
-    const resultData = new Int32Array(outerSize);
+    const result = ArrayStorage.empty(outputShape, 'int32');
+    const resultData = result.data as Int32Array;
 
     const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
       shape,
@@ -3938,7 +5013,7 @@ export function nanargmax(storage: ArrayStorage, axis?: number): ArrayStorage | 
       resultData[outerIdx] = maxIdx;
     }
 
-    return ArrayStorage.fromData(resultData, outputShape, 'int32');
+    return result;
   }
 
   // Non-complex path
@@ -3982,7 +5057,8 @@ export function nanargmax(storage: ArrayStorage, axis?: number): ArrayStorage | 
 
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Int32Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'int32');
+  const resultData = result.data as Int32Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -4007,7 +5083,7 @@ export function nanargmax(storage: ArrayStorage, axis?: number): ArrayStorage | 
     resultData[outerIdx] = maxIdx;
   }
 
-  return ArrayStorage.fromData(resultData, outputShape, 'int32');
+  return result;
 }
 
 /**
@@ -4015,6 +5091,12 @@ export function nanargmax(storage: ArrayStorage, axis?: number): ArrayStorage | 
  */
 export function nancumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
   const dtype = storage.dtype as DType;
+
+  // Integer types can't have NaN — delegate to regular cumsum (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return cumsum(storage, axis);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -4122,11 +5204,12 @@ export function nancumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
     return result;
   }
 
-  // Non-complex path
+  // Non-complex path — preserve float dtype
   if (axis === undefined) {
     // Flatten and cumsum
     const size = storage.size;
-    const resultData = new Float64Array(size);
+    const result = ArrayStorage.empty([size], dtype);
+    const resultData = result.data as Float64Array;
     let sum = 0;
     const contiguous = storage.isCContiguous;
     if (contiguous) {
@@ -4146,7 +5229,7 @@ export function nancumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
         resultData[i] = sum;
       }
     }
-    return ArrayStorage.fromData(resultData, [size], 'float64');
+    return result;
   }
 
   // Normalize axis
@@ -4158,8 +5241,9 @@ export function nancumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
     throw new Error(`axis ${axis} is out of bounds for array of dimension ${ndim}`);
   }
 
-  // Create result with same shape
-  const resultData = new Float64Array(storage.size);
+  // Create result with same shape — preserve float dtype
+  const result = ArrayStorage.empty([...shape], dtype);
+  const resultData = result.data as Float64Array;
   const axisSize = shape[normalizedAxis]!;
 
   // Calculate strides
@@ -4199,7 +5283,7 @@ export function nancumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
     }
   }
 
-  return ArrayStorage.fromData(resultData, [...shape], 'float64');
+  return result;
 }
 
 /**
@@ -4208,6 +5292,12 @@ export function nancumsum(storage: ArrayStorage, axis?: number): ArrayStorage {
  */
 export function nancumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
   const dtype = storage.dtype as DType;
+
+  // Integer types can't have NaN — delegate to regular cumprod (which has WASM)
+  if (!isComplexDType(dtype) && !isFloatDType(dtype)) {
+    return cumprod(storage, axis);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -4333,11 +5423,12 @@ export function nancumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
     return result;
   }
 
-  // Non-complex path
+  // Non-complex path — preserve float dtype
   if (axis === undefined) {
     // Flatten and cumprod
     const size = storage.size;
-    const resultData = new Float64Array(size);
+    const result = ArrayStorage.empty([size], dtype);
+    const resultData = result.data as Float64Array;
     let prod = 1;
     const contiguous = storage.isCContiguous;
     if (contiguous) {
@@ -4357,7 +5448,7 @@ export function nancumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
         resultData[i] = prod;
       }
     }
-    return ArrayStorage.fromData(resultData, [size], 'float64');
+    return result;
   }
 
   // Normalize axis
@@ -4369,8 +5460,9 @@ export function nancumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
     throw new Error(`axis ${axis} is out of bounds for array of dimension ${ndim}`);
   }
 
-  // Create result with same shape
-  const resultData = new Float64Array(storage.size);
+  // Create result with same shape — preserve float dtype
+  const result = ArrayStorage.empty([...shape], dtype);
+  const resultData = result.data as Float64Array;
   const axisSize = shape[normalizedAxis]!;
 
   // Calculate strides
@@ -4410,7 +5502,7 @@ export function nancumprod(storage: ArrayStorage, axis?: number): ArrayStorage {
     }
   }
 
-  return ArrayStorage.fromData(resultData, [...shape], 'float64');
+  return result;
 }
 
 /**
@@ -4420,8 +5512,16 @@ export function nanmedian(
   storage: ArrayStorage,
   axis?: number,
   keepdims: boolean = false
-): ArrayStorage | number {
-  throwIfComplex(storage.dtype, 'nanmedian', 'Complex numbers are not orderable.');
+): ArrayStorage | number | Complex {
+  if (isComplexDType(storage.dtype)) {
+    return _complexMedian(storage, axis, keepdims, true);
+  }
+
+  // Integer types can't have NaN — delegate to regular median (which has WASM)
+  if (!isFloatDType(storage.dtype)) {
+    return median(storage, axis, keepdims);
+  }
+
   const shape = storage.shape;
   const ndim = shape.length;
   const data = storage.data;
@@ -4478,7 +5578,8 @@ export function nanmedian(
 
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -4516,8 +5617,6 @@ export function nanmedian(
     }
   }
 
-  const result = ArrayStorage.fromData(resultData, outputShape, 'float64');
-
   if (keepdims) {
     const keepdimsShape = [...shape];
     keepdimsShape[normalizedAxis] = 1;
@@ -4537,6 +5636,17 @@ export function nanquantile(
   keepdims: boolean = false
 ): ArrayStorage | number {
   throwIfComplex(storage.dtype, 'nanquantile', 'Complex numbers are not orderable.');
+  if (storage.dtype === 'bool') {
+    throw new TypeError(
+      `ufunc 'subtract' not supported for boolean dtype. The '-' operator is not supported for booleans, use 'bitwise_xor' instead.`
+    );
+  }
+
+  // Integer types can't have NaN — delegate to regular quantile (which has WASM)
+  if (!isFloatDType(storage.dtype)) {
+    return quantile(storage, q, axis, keepdims);
+  }
+
   if (q < 0 || q > 1) {
     throw new Error('Quantile must be between 0 and 1');
   }
@@ -4600,7 +5710,8 @@ export function nanquantile(
 
   const outerSize = outputShape.reduce((a, b) => a * b, 1);
   const axisSize = shape[normalizedAxis]!;
-  const resultData = new Float64Array(outerSize);
+  const result = ArrayStorage.empty(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   const { baseOffsets, axisStride: axisStr } = precomputeAxisOffsets(
     shape,
@@ -4640,15 +5751,13 @@ export function nanquantile(
     }
   }
 
-  const resultQ = ArrayStorage.fromData(resultData, outputShape, 'float64');
-
   if (keepdims) {
     const keepdimsShape = [...shape];
     keepdimsShape[normalizedAxis] = 1;
     return ArrayStorage.fromData(resultData, keepdimsShape, 'float64');
   }
 
-  return resultQ;
+  return result;
 }
 
 /**

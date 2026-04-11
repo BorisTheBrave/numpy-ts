@@ -27,6 +27,7 @@
 export { Complex, type ComplexInput } from './common/complex';
 export { NDArray } from './full';
 export { NDArrayCore } from './common/ndarray-core';
+export { hasFloat16 } from './common/dtype';
 
 // ============================================================
 // Array Creation Functions
@@ -373,7 +374,7 @@ export {
 // Rounding Functions
 // ============================================================
 
-export { around, round_, ceil, fix, floor, rint, trunc } from './full';
+export { around, ceil, fix, floor, rint, trunc } from './full';
 
 // Alias
 export { around as round } from './full';
@@ -560,6 +561,7 @@ export type { SerializeTxtOptions } from './io/txt/serializer';
 
 // WASM configuration (for testing — set thresholdMultiplier to 0 to force WASM, Infinity to disable)
 export { wasmConfig } from './common/wasm/config';
+export { configureWasm } from './common/wasm/runtime';
 
 // Serializers - re-export directly (they accept NDArrayCore, and NDArray extends NDArrayCore)
 export { serializeNpy } from './io/npy/serializer';
@@ -681,6 +683,45 @@ export function fromregex(
   return upgradeToNDArray(fromregexCore(text, regexp, dtype));
 }
 
+// File IO functions (loadNpy, saveNpy, loadtxt, savetxt, etc.)
+// These use lazy fs resolution — work in Node/Bun/Deno, throw clear errors in browsers.
+// Note: genfromtxt/fromregex are excluded to avoid conflict with the buffer-based versions above.
+// Use the file-based versions via genfromtxtFile/fromregexFile, or use loadtxt for file-based text loading.
+export {
+  // Types
+  type LoadOptions,
+  type SaveNpzOptions,
+  type LoadTxtOptions,
+  type SaveTxtOptions,
+  // NPY
+  loadNpy,
+  loadNpySync,
+  saveNpy,
+  saveNpySync,
+  // NPZ
+  loadNpzFile,
+  loadNpzFileSync,
+  saveNpz as saveNpzFile,
+  saveNpzSync as saveNpzFileSync,
+  savez,
+  savez_compressed,
+  // Auto-detect
+  load,
+  loadSync,
+  save,
+  saveSync,
+  // Text
+  loadtxt,
+  loadtxtSync,
+  savetxt,
+  savetxtSync,
+  // File-based text parsers (distinct from buffer-based genfromtxt/fromregex above)
+  genfromtxt as genfromtxtFile,
+  genfromtxtSync as genfromtxtFileSync,
+  fromregex as fromregexFile,
+  fromregexSync as fromregexFileSync,
+} from './io/file-ops';
+
 // ============================================================
 // Random Namespace (np.random)
 // ============================================================
@@ -705,7 +746,54 @@ export const random = {
   set_state: randomOps.set_state,
   get_bit_generator: randomOps.get_bit_generator,
   set_bit_generator: randomOps.set_bit_generator,
-  default_rng: randomOps.default_rng,
+  default_rng: (seedValue?: number) => {
+    type ArrayLike = NDArrayClass | NDArrayCore | ArrayStorage;
+    const gen = randomOps.default_rng(seedValue);
+    const unwrap = (x: number | ArrayLike): number | ArrayStorage =>
+      x instanceof NDArrayClass
+        ? x.storage
+        : x instanceof NDArrayCore
+          ? x.storage
+          : (x as number | ArrayStorage);
+    return {
+      random: (size?: number | number[]) => wrapResult(gen.random(size)),
+      integers: (low: number, high?: number, size?: number | number[]) =>
+        wrapResult(gen.integers(low, high, size)),
+      standard_normal: (size?: number | number[]) => wrapResult(gen.standard_normal(size)),
+      normal: (loc?: number, scale?: number, size?: number | number[]) =>
+        wrapResult(gen.normal(loc, scale, size)),
+      uniform: (low?: number, high?: number, size?: number | number[]) =>
+        wrapResult(gen.uniform(low, high, size)),
+      choice: (
+        a: number | ArrayLike,
+        size?: number | number[],
+        replace?: boolean,
+        p?: ArrayLike | number[]
+      ) =>
+        wrapResult(
+          gen.choice(
+            unwrap(a),
+            size,
+            replace,
+            p instanceof NDArrayClass
+              ? p.storage
+              : p instanceof NDArrayCore
+                ? p.storage
+                : (p as ArrayStorage | number[] | undefined)
+          )
+        ),
+      permutation: (x: number | ArrayLike) => wrapResult(gen.permutation(unwrap(x))),
+      shuffle: (x: ArrayLike) =>
+        gen.shuffle(
+          x instanceof NDArrayClass ? x.storage : x instanceof NDArrayCore ? x.storage : x
+        ),
+      exponential: (scale?: number, size?: number | number[]) =>
+        wrapResult(gen.exponential(scale, size)),
+      poisson: (lam?: number, size?: number | number[]) => wrapResult(gen.poisson(lam, size)),
+      binomial: (n: number, p: number, size?: number | number[]) =>
+        wrapResult(gen.binomial(n, p, size)),
+    };
+  },
   Generator: randomOps.Generator,
 
   // Basic random functions
@@ -806,7 +894,10 @@ export const random = {
     p?: ArrayStorage | number[]
   ) => wrapResult(randomOps.choice(a, size, replace, p)),
   permutation: (x: number | ArrayStorage) => wrapResult(randomOps.permutation(x)),
-  shuffle: randomOps.shuffle,
+  shuffle: (x: NDArrayClass | NDArrayCore | ArrayStorage) =>
+    randomOps.shuffle(
+      x instanceof NDArrayClass ? x.storage : x instanceof NDArrayCore ? x.storage : x
+    ),
 };
 
 // ============================================================
@@ -924,4 +1015,4 @@ export const fft = {
 
 declare const __VERSION_PLACEHOLDER__: string;
 export const __version__ =
-  typeof __VERSION_PLACEHOLDER__ !== 'undefined' ? __VERSION_PLACEHOLDER__ : '0.13.1';
+  typeof __VERSION_PLACEHOLDER__ !== 'undefined' ? __VERSION_PLACEHOLDER__ : '1.2.0';

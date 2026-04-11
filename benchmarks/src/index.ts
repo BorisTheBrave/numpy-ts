@@ -7,7 +7,6 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { getBenchmarkSpecs, filterByCategory } from './specs';
-import { setBenchmarkConfig } from './runner';
 import { runPythonBenchmarks } from './python-runner';
 import { runPyodideBenchmarks } from './pyodide-runner';
 import { detectRuntimes, spawnRuntimeBenchmark } from './runtime-spawner';
@@ -20,7 +19,11 @@ import {
   printMultiRuntimeResults,
 } from './analysis';
 import { generateHTMLReport, generateMultiRuntimeHTMLReport } from './visualization';
-import { generatePNGChart, generateMultiRuntimePNGChart } from './chart-generator';
+import {
+  generatePNGChart,
+  generateH2HChart,
+  generateMultiRuntimePNGChart,
+} from './chart-generator';
 import { validateBenchmarks } from './validation';
 import type {
   BenchmarkOptions,
@@ -38,7 +41,7 @@ const packageJson = JSON.parse(
 function getMachineInfo(): string {
   const cpu = os.cpus()[0]?.model ?? 'Unknown CPU';
   const cores = os.cpus().length;
-  const ramGb = Math.round(os.totalmem() / (1024 ** 3));
+  const ramGb = Math.round(os.totalmem() / 1024 ** 3);
   const arch = os.arch();
   return `${cpu} (${cores} cores, ${ramGb} GB, ${arch})`;
 }
@@ -88,7 +91,7 @@ function tryLoadCachedPython(
       results.push(cached.numpy);
     }
 
-    const ageHours = Math.round(ageMs / (60 * 60 * 1000) * 10) / 10;
+    const ageHours = Math.round((ageMs / (60 * 60 * 1000)) * 10) / 10;
     console.log(
       `Using cached NumPy results (${ageHours}h old). Pass --fresh to re-run Python benchmarks.`
     );
@@ -135,6 +138,19 @@ async function main() {
       options.fresh = true;
     } else if (arg === '--pyodide') {
       options.pyodide = true;
+    } else if (arg === '--size' && i + 1 < args.length) {
+      const s = args[++i] as string;
+      if (s === 'small' || s === 'large') options.sizeScale = s;
+      else {
+        console.error(`Unknown size scale: ${s}. Use 'small' or 'large'.`);
+        process.exit(1);
+      }
+    } else if (arg === '--no-wasm') {
+      options.noWasm = true;
+    } else if (arg === '--skip-numpy') {
+      options.skipNumpy = true;
+    } else if (arg === '--dtype' && i + 1 < args.length) {
+      options.dtypes = args[++i]!.split(',').map((s) => s.trim());
     } else if (arg === '--help' || arg === '-h') {
       printHelp();
       process.exit(0);
@@ -148,21 +164,21 @@ async function main() {
   if (options.mode === 'quick') {
     minSampleTimeMs = 50;
     targetSamples = 1;
-    setBenchmarkConfig(minSampleTimeMs, targetSamples);
   } else if (options.mode === 'full') {
     minSampleTimeMs = 100;
     targetSamples = 5;
-    setBenchmarkConfig(minSampleTimeMs, targetSamples);
   } else {
     minSampleTimeMs = 100;
     targetSamples = 5;
-    setBenchmarkConfig(minSampleTimeMs, targetSamples);
   }
 
   console.log('NumPy vs numpy-ts Benchmark Suite\n');
   console.log(`Mode: ${options.mode}`);
   if (options.singleThread) {
     console.log('NumPy threading: single-threaded (OMP/MKL/OpenBLAS threads = 1)');
+  }
+  if (options.noWasm) {
+    console.log('WASM kernels: disabled (--no-wasm)');
   }
 
   // Detect available runtimes
@@ -186,13 +202,11 @@ async function main() {
     }
   }
 
-  const runtimeStr = selectedRuntimes
-    .map((r) => `${r.name} v${r.version}`)
-    .join(', ');
+  const runtimeStr = selectedRuntimes.map((r) => `${r.name} v${r.version}`).join(', ');
   console.log(`Runtimes: ${runtimeStr}`);
 
   // Get benchmark specifications
-  let specs = getBenchmarkSpecs(options.mode || 'standard');
+  let specs = getBenchmarkSpecs(options.mode || 'standard', options.sizeScale || 'default');
 
   // In quick mode, run only the representative tagged specs
   if (options.mode === 'quick') {
@@ -210,12 +224,35 @@ async function main() {
   }
 
   if (options.spec) {
-    const pattern = options.spec.toLowerCase();
+    const patterns = options.spec.split(',').map((p: string) => p.trim().toLowerCase());
     console.log(`Spec filter: "${options.spec}"`);
-    specs = specs.filter((s) => s.name.toLowerCase().includes(pattern));
+    specs = specs.filter((s) => {
+      const name = s.name.toLowerCase();
+      return patterns.some((p: string) => name.includes(p));
+    });
 
     if (specs.length === 0) {
       console.error('No benchmarks matched --spec: ' + options.spec);
+      process.exit(1);
+    }
+  }
+
+  if (options.dtypes) {
+    const dtypeSet = new Set(options.dtypes);
+    console.log(`DType filter: ${options.dtypes.join(', ')}`);
+    specs = specs.filter((s) => {
+      // Extract dtype from spec name suffix (e.g. "add float32" → "float32")
+      // Specs without a dtype suffix are implicitly float64
+      const words = s.name.split(' ');
+      const lastWord = words[words.length - 1]!;
+      const specDtype =
+        s.setup.a?.dtype ??
+        (lastWord.match(/^(float|int|uint|bool|complex)/) ? lastWord : 'float64');
+      return dtypeSet.has(specDtype);
+    });
+
+    if (specs.length === 0) {
+      console.error('No benchmarks matched --dtype: ' + options.dtypes.join(','));
       process.exit(1);
     }
   }
@@ -225,63 +262,101 @@ async function main() {
   try {
     // Validate correctness before benchmarking
     const nonValidatableOperations = new Set([
-      'linalg_det', 'linalg_qr', 'linalg_cholesky', 'linalg_svd', 'linalg_eig', 'linalg_eigh',
-      'linalg_eigvals', 'linalg_eigvalsh', 'linalg_matrix_rank', 'linalg_pinv', 'linalg_cond',
-      'linalg_lstsq', 'linalg_matrix_power'
+      'linalg_det',
+      'linalg_qr',
+      'linalg_cholesky',
+      'linalg_svd',
+      'linalg_eig',
+      'linalg_eigh',
+      'linalg_eigvals',
+      'linalg_eigvalsh',
+      'linalg_matrix_rank',
+      'linalg_pinv',
+      'linalg_cond',
+      'linalg_lstsq',
+      'linalg_matrix_power',
     ]);
     const validatableSpecs = specs.filter(
-      (spec) =>
-        !Object.values(spec.setup).some((s) => s.dtype === 'int64' || s.dtype === 'uint64') &&
-        spec.category !== 'io' &&
-        !nonValidatableOperations.has(spec.operation)
+      (spec) => spec.category !== 'io' && !nonValidatableOperations.has(spec.operation)
     );
-    if (validatableSpecs.length > 0) {
-      console.log('Validating correctness against NumPy...');
-      await validateBenchmarks(validatableSpecs);
-      console.log('');
-    }
-    const skippedCount = specs.length - validatableSpecs.length;
-    if (skippedCount > 0) {
+    // Skip validation for non-default sizes — correctness doesn't change with array size
+    if (options.sizeScale && options.sizeScale !== 'default') {
       console.log(
-        `Skipping validation for ${skippedCount} benchmarks (int64/uint64/IO/Complex linalg)\n`
+        `Skipping validation for --size ${options.sizeScale} (correctness validated at default size)\n`
       );
+    } else {
+      if (validatableSpecs.length > 0) {
+        console.log('Validating correctness against NumPy...');
+        await validateBenchmarks(validatableSpecs);
+        console.log('');
+      }
+      const skippedCount = specs.length - validatableSpecs.length;
+      if (skippedCount > 0) {
+        console.log(`Skipping validation for ${skippedCount} benchmarks (IO/Complex linalg)\n`);
+      }
     }
 
-    // Determine file suffix based on mode, threading, and baseline
+    // Determine file suffix based on mode, threading, baseline, and runtimes
+    const sizeSuffix =
+      options.sizeScale === 'small' ? '-small' : options.sizeScale === 'large' ? '-large' : '';
+    // Runtime suffix: single non-node runtime → "-deno"/"-bun"; multiple → "-runtimes"; node-only → ""
+    const runtimeSuffix =
+      selectedRuntimes.length > 1
+        ? '-runtimes'
+        : selectedRuntimes.length === 1 && selectedRuntimes[0]!.name !== 'node'
+          ? `-${selectedRuntimes[0]!.name}`
+          : '';
     const modeSuffix =
       (options.mode === 'full' ? '-full' : '') +
       (options.singleThread ? '-single' : '') +
+      sizeSuffix +
+      runtimeSuffix +
       (options.pyodide ? '-pyodide' : '');
     const resultsDir = path.resolve(__dirname, '../results');
     const baselineType = options.pyodide ? 'pyodide' : 'python';
 
     // Run NumPy benchmarks (native Python or Pyodide WASM)
     let numpyResults: BenchmarkTiming[];
-    let pythonVersion: string;
-    let numpyVersion: string;
+    let pythonVersion: string = 'unknown';
+    let numpyVersion: string = 'unknown';
 
-    const cached = options.fresh ? null : tryLoadCachedPython(specs, modeSuffix, resultsDir);
-    if (cached) {
-      numpyResults = cached.results;
-      pythonVersion = cached.pythonVersion;
-      numpyVersion = cached.numpyVersion;
-    } else if (options.pyodide) {
-      console.log('Running NumPy benchmarks via Pyodide (WASM)...');
-      const pyResult = await runPyodideBenchmarks(specs, minSampleTimeMs, targetSamples);
-      numpyResults = pyResult.results;
-      pythonVersion = pyResult.pythonVersion;
-      numpyVersion = pyResult.numpyVersion + ' (Pyodide/WASM)';
+    if (options.skipNumpy) {
+      console.log('Skipping NumPy benchmarks (--skip-numpy)\n');
+      numpyResults = specs.map((s) => ({
+        name: s.name,
+        mean_ms: 0,
+        median_ms: 0,
+        min_ms: 0,
+        max_ms: 0,
+        std_ms: 0,
+        ops_per_sec: 0,
+        total_ops: 0,
+        total_samples: 0,
+      }));
     } else {
-      console.log('Running Python NumPy benchmarks...');
-      const pyResult = await runPythonBenchmarks(
-        specs,
-        minSampleTimeMs,
-        targetSamples,
-        options.singleThread ?? false
-      );
-      numpyResults = pyResult.results;
-      pythonVersion = pyResult.pythonVersion;
-      numpyVersion = pyResult.numpyVersion;
+      const cached = options.fresh ? null : tryLoadCachedPython(specs, modeSuffix, resultsDir);
+      if (cached) {
+        numpyResults = cached.results;
+        pythonVersion = cached.pythonVersion;
+        numpyVersion = cached.numpyVersion;
+      } else if (options.pyodide) {
+        console.log('Running NumPy benchmarks via Pyodide (WASM)...');
+        const pyResult = await runPyodideBenchmarks(specs, minSampleTimeMs, targetSamples);
+        numpyResults = pyResult.results;
+        pythonVersion = pyResult.pythonVersion;
+        numpyVersion = pyResult.numpyVersion + ' (Pyodide/WASM)';
+      } else {
+        console.log('Running Python NumPy benchmarks...');
+        const pyResult = await runPythonBenchmarks(
+          specs,
+          minSampleTimeMs,
+          targetSamples,
+          options.singleThread ?? false
+        );
+        numpyResults = pyResult.results;
+        pythonVersion = pyResult.pythonVersion;
+        numpyVersion = pyResult.numpyVersion;
+      }
     }
 
     // Run each JS runtime via subprocess
@@ -291,11 +366,38 @@ async function main() {
     for (const runtime of selectedRuntimes) {
       console.log(`\nRunning numpy-ts benchmarks under ${runtime.name}...`);
       try {
+        // Build expected WASM usage map from reference results
+        // Build expected WASM map keyed by op+dtype (strip [size] so it works across size scales)
+        const stripSize = (name: string) =>
+          name
+            .replace(/\s*\[.*?\]/g, '')
+            .replace(/\(.*?\)/g, '()')
+            .trim();
+        const expectedWasm: Record<string, boolean> = {};
+        const refCandidates = [
+          path.join(resultsDir, `latest${modeSuffix}.json`),
+          path.join(resultsDir, 'latest-full.json'),
+        ];
+        for (const refPath of refCandidates) {
+          try {
+            const ref = JSON.parse(fs.readFileSync(refPath, 'utf-8'));
+            for (const r of ref.results ?? []) {
+              expectedWasm[stripSize(r.name)] = !!r.wasmUsed;
+            }
+            break;
+          } catch {
+            /* try next candidate */
+          }
+        }
+
         const { results, version } = await spawnRuntimeBenchmark(
           runtime.name,
           specs,
           minSampleTimeMs,
           targetSamples,
+          options.noWasm ?? false,
+          expectedWasm,
+          options.sizeScale
         );
         runtimeResultsMap.set(runtime.name, results);
         runtimeVersions[runtime.name] = version;
@@ -310,101 +412,110 @@ async function main() {
       process.exit(1);
     }
 
-    // Save results
-    const plotsDir = path.resolve(resultsDir, 'plots');
-    if (!fs.existsSync(resultsDir)) fs.mkdirSync(resultsDir, { recursive: true });
-    if (!fs.existsSync(plotsDir)) fs.mkdirSync(plotsDir, { recursive: true });
-
-    if (runtimeResultsMap.size === 1) {
-      // Single runtime: use legacy BenchmarkReport format for backward compatibility
-      const [runtimeName, jsResults] = [...runtimeResultsMap.entries()][0]!;
-      const comparisons = compareResults(specs, numpyResults, jsResults);
-      const summary = calculateSummary(comparisons);
-
-      printResults(comparisons, summary);
-
-      const report: BenchmarkReport = {
-        timestamp: new Date().toISOString(),
-        environment: {
-          node_version: runtimeVersions[runtimeName] || process.version,
-          python_version: pythonVersion,
-          numpy_version: numpyVersion,
-          numpyjs_version: packageJson.version,
-          machine: getMachineInfo(),
-          baseline: baselineType,
-        },
-        results: comparisons,
-        summary,
-      };
-
-      const jsonPath = options.output
-        ? path.resolve(options.output)
-        : path.join(resultsDir, `latest${modeSuffix}.json`);
-      fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2));
-      console.log(`Results saved to: ${jsonPath}`);
-
-      const historyDir = path.join(resultsDir, 'history');
-      if (!fs.existsSync(historyDir)) fs.mkdirSync(historyDir, { recursive: true });
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      fs.writeFileSync(
-        path.join(historyDir, `benchmark${modeSuffix}-${timestamp}.json`),
-        JSON.stringify(report, null, 2)
-      );
-
-      const htmlPath = path.join(plotsDir, `latest${modeSuffix}.html`);
-      generateHTMLReport(report, htmlPath);
-      console.log(`HTML report saved to: ${htmlPath}`);
-
-      const pngPath = path.join(plotsDir, `latest${modeSuffix}.png`);
-      await generatePNGChart(report, pngPath);
-      console.log(`PNG chart saved to: ${pngPath}`);
-
-      console.log(`\nView report: open ${htmlPath}`);
+    // Skip saving results when NumPy was skipped — ratios would be meaningless
+    if (options.skipNumpy) {
+      console.log('\nResults not saved (--skip-numpy).');
     } else {
-      // Multiple runtimes: use MultiRuntimeReport format
-      const comparisons = compareMultiRuntime(specs, numpyResults, runtimeResultsMap);
-      const summaries = calculateMultiRuntimeSummaries(comparisons);
+      // Save results
+      const plotsDir = path.resolve(resultsDir, 'plots');
+      if (!fs.existsSync(resultsDir)) fs.mkdirSync(resultsDir, { recursive: true });
+      if (!fs.existsSync(plotsDir)) fs.mkdirSync(plotsDir, { recursive: true });
 
-      printMultiRuntimeResults(comparisons, summaries);
+      if (runtimeResultsMap.size === 1) {
+        // Single runtime: use legacy BenchmarkReport format for backward compatibility
+        const [runtimeName, jsResults] = [...runtimeResultsMap.entries()][0]!;
+        const comparisons = compareResults(specs, numpyResults, jsResults);
+        const summary = calculateSummary(comparisons);
 
-      const report: MultiRuntimeReport = {
-        timestamp: new Date().toISOString(),
-        environment: {
-          python_version: pythonVersion,
-          numpy_version: numpyVersion,
-          numpyjs_version: packageJson.version,
-          runtimes: runtimeVersions,
-          machine: getMachineInfo(),
-          baseline: baselineType,
-        },
-        results: comparisons,
-        summaries,
-      };
+        printResults(comparisons, summary);
 
-      const jsonPath = options.output
-        ? path.resolve(options.output)
-        : path.join(resultsDir, `latest${modeSuffix}.json`);
-      fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2));
-      console.log(`Results saved to: ${jsonPath}`);
+        const report: BenchmarkReport = {
+          timestamp: new Date().toISOString(),
+          environment: {
+            node_version: runtimeVersions[runtimeName] || process.version,
+            python_version: pythonVersion,
+            numpy_version: numpyVersion,
+            numpyjs_version: packageJson.version,
+            machine: getMachineInfo(),
+            baseline: baselineType,
+          },
+          results: comparisons,
+          summary,
+        };
 
-      const historyDir = path.join(resultsDir, 'history');
-      if (!fs.existsSync(historyDir)) fs.mkdirSync(historyDir, { recursive: true });
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      fs.writeFileSync(
-        path.join(historyDir, `benchmark${modeSuffix}-${timestamp}.json`),
-        JSON.stringify(report, null, 2)
-      );
+        const jsonPath = options.output
+          ? path.resolve(options.output)
+          : path.join(resultsDir, `latest${modeSuffix}.json`);
+        fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2));
+        console.log(`Results saved to: ${jsonPath}`);
 
-      const htmlPath = path.join(plotsDir, `latest${modeSuffix}.html`);
-      generateMultiRuntimeHTMLReport(report, htmlPath);
-      console.log(`HTML report saved to: ${htmlPath}`);
+        const historyDir = path.join(resultsDir, 'history');
+        if (!fs.existsSync(historyDir)) fs.mkdirSync(historyDir, { recursive: true });
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        fs.writeFileSync(
+          path.join(historyDir, `benchmark${modeSuffix}-${timestamp}.json`),
+          JSON.stringify(report, null, 2)
+        );
 
-      const pngPath = path.join(plotsDir, `latest${modeSuffix}.png`);
-      await generateMultiRuntimePNGChart(report, pngPath);
-      console.log(`PNG chart saved to: ${pngPath}`);
+        const htmlPath = path.join(plotsDir, `latest${modeSuffix}.html`);
+        generateHTMLReport(report, htmlPath);
+        console.log(`HTML report saved to: ${htmlPath}`);
 
-      console.log(`\nView report: open ${htmlPath}`);
-    }
+        const pngPath = path.join(plotsDir, `latest${modeSuffix}.png`);
+        await generatePNGChart(report, pngPath);
+        console.log(`PNG chart saved to: ${pngPath}`);
+
+        const h2hPath = path.join(plotsDir, `latest${modeSuffix}-h2h.png`);
+        await generateH2HChart(report, h2hPath);
+        console.log(`H2H chart saved to: ${h2hPath}`);
+
+        console.log(`\nView report: open ${htmlPath}`);
+      } else {
+        // Multiple runtimes: use MultiRuntimeReport format
+        const comparisons = compareMultiRuntime(specs, numpyResults, runtimeResultsMap);
+        const summaries = calculateMultiRuntimeSummaries(comparisons);
+
+        printMultiRuntimeResults(comparisons, summaries);
+
+        const report: MultiRuntimeReport = {
+          timestamp: new Date().toISOString(),
+          environment: {
+            python_version: pythonVersion,
+            numpy_version: numpyVersion,
+            numpyjs_version: packageJson.version,
+            runtimes: runtimeVersions,
+            machine: getMachineInfo(),
+            baseline: baselineType,
+          },
+          results: comparisons,
+          summaries,
+        };
+
+        const jsonPath = options.output
+          ? path.resolve(options.output)
+          : path.join(resultsDir, `latest${modeSuffix}.json`);
+        fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2));
+        console.log(`Results saved to: ${jsonPath}`);
+
+        const historyDir = path.join(resultsDir, 'history');
+        if (!fs.existsSync(historyDir)) fs.mkdirSync(historyDir, { recursive: true });
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        fs.writeFileSync(
+          path.join(historyDir, `benchmark${modeSuffix}-${timestamp}.json`),
+          JSON.stringify(report, null, 2)
+        );
+
+        const htmlPath = path.join(plotsDir, `latest${modeSuffix}.html`);
+        generateMultiRuntimeHTMLReport(report, htmlPath);
+        console.log(`HTML report saved to: ${htmlPath}`);
+
+        const pngPath = path.join(plotsDir, `latest${modeSuffix}.png`);
+        await generateMultiRuntimePNGChart(report, pngPath);
+        console.log(`PNG chart saved to: ${pngPath}`);
+
+        console.log(`\nView report: open ${htmlPath}`);
+      }
+    } // end if (!skipNumpy)
   } catch (error) {
     console.error('Benchmark failed:', error);
     process.exit(1);
@@ -428,6 +539,10 @@ Options:
                        Values: node, deno, bun  (e.g. --runtime node,bun)
   --category <name>    Run only benchmarks in specified category
   --spec <pattern>     Run only benchmarks whose name contains <pattern> (case-insensitive)
+  --dtype <list>       Comma-separated dtypes to include (e.g. --dtype float16,float32)
+  --size <scale>       Array size scale: 'small' (32x32) or 'large' (1000x1000)
+                       Default uses standard sizes (100x100). Affects all benchmarks.
+  --no-wasm            Disable WASM/SIMD kernels (fall back to pure JS for all ops)
   --pyodide            Use Pyodide (WASM NumPy) as baseline instead of native Python
   --fresh              Force re-run Python/Pyodide benchmarks (skip cache)
   --output <path>      Save JSON results to specified path
@@ -436,7 +551,8 @@ Options:
 Categories:
   creation             Array creation (zeros, ones, arange, etc.)
   arithmetic           Arithmetic operations (add, multiply, etc.; includes int64/uint64 in full)
-  math                 Math ops (sqrt, exp, log, trig, etc.)
+  math                 Math ops (sqrt, exp, log, abs, etc.)
+  trig                 Trigonometric & hyperbolic functions (sin, cos, tan, sinh, cosh, tanh, and arc variants)
   linalg               Linear algebra (matmul, dot, inv, svd, etc.)
   reductions           Reductions (sum, mean, std, etc.)
   statistics           Statistics & histograms (cov, corrcoef, histogram, etc.)
@@ -464,6 +580,7 @@ Examples:
   npm run bench:bun                       # Shorthand: Bun only
   npm run bench -- --category linalg      # Run only linalg benchmarks
   npm run bench -- --spec gcd             # Run only benchmarks matching "gcd"
+  npm run bench -- --dtype float16,float32 # Run only float16 and float32 benchmarks
 `);
 }
 

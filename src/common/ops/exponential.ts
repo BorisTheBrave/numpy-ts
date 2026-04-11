@@ -10,8 +10,58 @@
 
 import { ArrayStorage } from '../storage';
 import { elementwiseUnaryOp, elementwiseBinaryOp, broadcastShapes } from '../internal/compute';
-import { isBigIntDType, isComplexDType, throwIfComplex, type DType } from '../dtype';
+import {
+  isBigIntDType,
+  isComplexDType,
+  throwIfComplex,
+  mathResultDtype,
+  promoteDTypes,
+  type DType,
+} from '../dtype';
 import { Complex } from '../complex';
+import { wasmSqrt } from '../wasm/sqrt';
+
+/** Convert bool storage to int8 (NumPy promotes bool → int8 for arithmetic). */
+function boolToInt8(a: ArrayStorage): ArrayStorage {
+  return boolToType(a, 'int8');
+}
+
+/** Convert bool array to a target dtype. */
+function boolToType(a: ArrayStorage, dtype: DType): ArrayStorage {
+  const result = ArrayStorage.empty(Array.from(a.shape), dtype);
+  const src = a.data as Uint8Array;
+  const off = a.offset;
+  const size = a.size;
+  if (isBigIntDType(dtype)) {
+    const dst = result.data as unknown as BigInt64Array;
+    for (let i = 0; i < size; i++) dst[i] = BigInt(src[off + i]!);
+  } else if (isComplexDType(dtype)) {
+    const dst = result.data as Float64Array;
+    for (let i = 0; i < size; i++) {
+      dst[i * 2] = src[off + i]!;
+      dst[i * 2 + 1] = 0;
+    }
+  } else {
+    const dst = result.data;
+    for (let i = 0; i < size; i++) dst[i] = src[off + i]! as number;
+  }
+  return result;
+}
+
+/** Convert bool to math float type (float16/float32) for math binary ops. */
+function boolToMathFloat(a: ArrayStorage): ArrayStorage {
+  const dt = mathResultDtype('bool');
+  const result = ArrayStorage.empty(Array.from(a.shape), dt);
+  const src = a.data as Uint8Array;
+  const dst = result.data;
+  const off = a.offset;
+  for (let i = 0; i < a.size; i++) dst[i] = src[off + i]!;
+  return result;
+}
+import { wasmPower, wasmPowerScalar } from '../wasm/power';
+import { wasmExp } from '../wasm/exp';
+import { wasmExp2 } from '../wasm/exp2';
+import { wasmLogaddexp, wasmLogaddexpScalar } from '../wasm/logaddexp';
 
 /**
  * Square root of each element
@@ -30,7 +80,7 @@ export function sqrt(a: ArrayStorage): ArrayStorage {
     const contiguous = a.isCContiguous;
 
     // Result is same complex type
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -65,6 +115,9 @@ export function sqrt(a: ArrayStorage): ArrayStorage {
     return result;
   }
 
+  const wasmResult = wasmSqrt(a);
+  if (wasmResult) return wasmResult;
+
   return elementwiseUnaryOp(a, Math.sqrt, false); // false = promote integers to float64
 }
 
@@ -78,6 +131,17 @@ export function sqrt(a: ArrayStorage): ArrayStorage {
  * @returns Result storage with power applied
  */
 export function power(a: ArrayStorage, b: ArrayStorage | number): ArrayStorage {
+  // NumPy promotes bool to the other operand's type for power (bool+bool → int8)
+  if (a.dtype === 'bool' && typeof b !== 'number' && b.dtype !== 'bool') {
+    return power(boolToType(a, b.dtype), b);
+  }
+  if (a.dtype === 'bool') {
+    const a8 = boolToInt8(a);
+    return power(a8, typeof b === 'number' ? b : b.dtype === 'bool' ? boolToInt8(b) : b);
+  }
+  if (typeof b !== 'number' && b.dtype === 'bool') {
+    return power(a, boolToType(b, a.dtype));
+  }
   if (typeof b === 'number') {
     return powerScalar(a, b);
   }
@@ -90,6 +154,14 @@ export function power(a: ArrayStorage, b: ArrayStorage | number): ArrayStorage {
     return complexPowerArray(a, b);
   }
 
+  // Scalar broadcast: if b is a single element and same dtype, use the faster scalar path
+  if (b.size === 1 && a.dtype === b.dtype) {
+    return powerScalar(a, Number(b.iget(0)));
+  }
+
+  const wasmResult = wasmPower(a, b);
+  if (wasmResult) return wasmResult;
+
   return elementwiseBinaryOp(a, b, Math.pow, 'power');
 }
 
@@ -101,15 +173,12 @@ function complexPowerArray(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const aIsComplex = isComplexDType(a.dtype);
   const bIsComplex = isComplexDType(b.dtype);
 
-  // Result dtype: complex128 if any is complex128 or float64, else complex64
-  const resultDtype: DType =
-    a.dtype === 'complex128' || b.dtype === 'complex128' || b.dtype === 'float64'
-      ? 'complex128'
-      : 'complex64';
+  // Use standard promotion rules for complex result dtype
+  const resultDtype: DType = promoteDTypes(a.dtype, b.dtype);
 
   const shape = Array.from(a.shape);
   const size = a.size;
-  const result = ArrayStorage.zeros(shape, resultDtype);
+  const result = ArrayStorage.empty(shape, resultDtype);
   const dstData = result.data as Float64Array | Float32Array;
   const aContiguous = a.isCContiguous;
   const bContiguous = b.isCContiguous;
@@ -151,6 +220,24 @@ function complexPowerArray(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
       expIm = 0;
     }
 
+    // Special case: 0^w (avoid NaN from 0 * -Infinity in log path)
+    if (baseRe === 0 && baseIm === 0) {
+      if (expRe > 0 && expIm === 0) {
+        // 0^(positive real) = 0
+        dstData[i * 2] = 0;
+        dstData[i * 2 + 1] = 0;
+      } else if (expRe === 0 && expIm === 0) {
+        // 0^0 = 1
+        dstData[i * 2] = 1;
+        dstData[i * 2 + 1] = 0;
+      } else {
+        // 0^(negative or complex exponent) → NaN or inf per IEEE
+        dstData[i * 2] = NaN;
+        dstData[i * 2 + 1] = NaN;
+      }
+      continue;
+    }
+
     // z^w = exp(w * ln(z))
     // ln(z) = ln(|z|) + i*arg(z)
     const mag = Math.sqrt(baseRe * baseRe + baseIm * baseIm);
@@ -183,10 +270,16 @@ function powerScalar(storage: ArrayStorage, exponent: number): ArrayStorage {
   const off = storage.offset;
   const contiguous = storage.isCContiguous;
 
+  // Try WASM fast path (non-complex only)
+  if (!isComplexDType(dtype)) {
+    const wasmResult = wasmPowerScalar(storage, exponent);
+    if (wasmResult) return wasmResult;
+  }
+
   // Handle complex types
   if (isComplexDType(dtype)) {
     // z^n = |z|^n * (cos(n*θ) + i*sin(n*θ))
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -231,7 +324,7 @@ function powerScalar(storage: ArrayStorage, exponent: number): ArrayStorage {
   const resultDtype = needsFloatPromotion ? 'float64' : dtype;
 
   // Create result with appropriate dtype
-  const result = ArrayStorage.zeros(shape, resultDtype);
+  const result = ArrayStorage.empty(shape, resultDtype);
   const resultData = result.data;
 
   if (isBigIntDType(dtype)) {
@@ -294,7 +387,7 @@ export function exp(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const contiguous = a.isCContiguous;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -322,6 +415,9 @@ export function exp(a: ArrayStorage): ArrayStorage {
 
     return result;
   }
+
+  const wasmResult = wasmExp(a);
+  if (wasmResult) return wasmResult;
 
   return elementwiseUnaryOp(a, Math.exp, false);
 }
@@ -343,7 +439,7 @@ export function exp2(a: ArrayStorage): ArrayStorage {
     const contiguous = a.isCContiguous;
     const ln2 = Math.LN2;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -374,6 +470,9 @@ export function exp2(a: ArrayStorage): ArrayStorage {
     return result;
   }
 
+  const wasmResult = wasmExp2(a);
+  if (wasmResult) return wasmResult;
+
   return elementwiseUnaryOp(a, (x) => Math.pow(2, x), false);
 }
 
@@ -394,7 +493,7 @@ export function expm1(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const contiguous = a.isCContiguous;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -442,7 +541,7 @@ export function log(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const contiguous = a.isCContiguous;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -493,7 +592,7 @@ export function log2(a: ArrayStorage): ArrayStorage {
     const contiguous = a.isCContiguous;
     const invLn2 = 1 / Math.LN2;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -544,7 +643,7 @@ export function log10(a: ArrayStorage): ArrayStorage {
     const contiguous = a.isCContiguous;
     const invLn10 = 1 / Math.LN10;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -595,7 +694,7 @@ export function log1p(a: ArrayStorage): ArrayStorage {
     const size = a.size;
     const contiguous = a.isCContiguous;
 
-    const result = ArrayStorage.zeros(shape, dtype);
+    const result = ArrayStorage.empty(shape, dtype);
     const dstData = result.data as Float64Array | Float32Array;
 
     if (contiguous) {
@@ -641,6 +740,12 @@ export function log1p(a: ArrayStorage): ArrayStorage {
  * @returns Result storage with logaddexp applied
  */
 export function logaddexp(x1: ArrayStorage, x2: ArrayStorage | number): ArrayStorage {
+  if (x1.dtype === 'bool')
+    return logaddexp(
+      boolToMathFloat(x1),
+      typeof x2 === 'number' ? x2 : x2.dtype === 'bool' ? boolToMathFloat(x2) : x2
+    );
+  if (typeof x2 !== 'number' && x2.dtype === 'bool') return logaddexp(x1, boolToMathFloat(x2));
   throwIfComplex(x1.dtype, 'logaddexp', 'logaddexp is not supported for complex numbers.');
   if (typeof x2 !== 'number') {
     throwIfComplex(x2.dtype, 'logaddexp', 'logaddexp is not supported for complex numbers.');
@@ -656,16 +761,17 @@ export function logaddexp(x1: ArrayStorage, x2: ArrayStorage | number): ArraySto
  * @private
  */
 function logaddexpArray(x1: ArrayStorage, x2: ArrayStorage): ArrayStorage {
+  const wasmResult = wasmLogaddexp(x1, x2);
+  if (wasmResult) return wasmResult;
+
   const outputShape = broadcastShapes(x1.shape, x2.shape);
   const size = outputShape.reduce((a, b) => a * b, 1);
   const dtype1 = x1.dtype;
   const dtype2 = x2.dtype;
 
-  // Always promote to float64 for logaddexp (matching NumPy behavior)
-  // Only preserve float32 if both inputs are float32
-  const resultDtype = dtype1 === 'float32' && dtype2 === 'float32' ? 'float32' : 'float64';
+  const resultDtype = mathResultDtype(promoteDTypes(dtype1, dtype2));
 
-  const result = ArrayStorage.zeros(outputShape, resultDtype);
+  const result = ArrayStorage.empty(outputShape, resultDtype);
   const resultData = result.data;
 
   // Use broadcast iteration
@@ -687,15 +793,17 @@ function logaddexpArray(x1: ArrayStorage, x2: ArrayStorage): ArrayStorage {
  * @private
  */
 function logaddexpScalar(storage: ArrayStorage, x2: number): ArrayStorage {
+  const wasmResult = wasmLogaddexpScalar(storage, x2);
+  if (wasmResult) return wasmResult;
+
   const dtype = storage.dtype;
   const shape = Array.from(storage.shape);
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  // Always promote to float64 for logaddexp
-  const resultDtype = dtype === 'float32' ? 'float32' : 'float64';
+  const resultDtype = mathResultDtype(dtype);
 
-  const result = ArrayStorage.zeros(shape, resultDtype);
+  const result = ArrayStorage.empty(shape, resultDtype);
   const resultData = result.data;
 
   if (contiguous) {
@@ -730,6 +838,12 @@ function logaddexpScalar(storage: ArrayStorage, x2: number): ArrayStorage {
  * @returns Result storage with logaddexp2 applied
  */
 export function logaddexp2(x1: ArrayStorage, x2: ArrayStorage | number): ArrayStorage {
+  if (x1.dtype === 'bool')
+    return logaddexp2(
+      boolToMathFloat(x1),
+      typeof x2 === 'number' ? x2 : x2.dtype === 'bool' ? boolToMathFloat(x2) : x2
+    );
+  if (typeof x2 !== 'number' && x2.dtype === 'bool') return logaddexp2(x1, boolToMathFloat(x2));
   throwIfComplex(x1.dtype, 'logaddexp2', 'logaddexp2 is not supported for complex numbers.');
   if (typeof x2 !== 'number') {
     throwIfComplex(x2.dtype, 'logaddexp2', 'logaddexp2 is not supported for complex numbers.');
@@ -750,11 +864,9 @@ function logaddexp2Array(x1: ArrayStorage, x2: ArrayStorage): ArrayStorage {
   const dtype1 = x1.dtype;
   const dtype2 = x2.dtype;
 
-  // Always promote to float64 for logaddexp2 (matching NumPy behavior)
-  // Only preserve float32 if both inputs are float32
-  const resultDtype = dtype1 === 'float32' && dtype2 === 'float32' ? 'float32' : 'float64';
+  const resultDtype = mathResultDtype(promoteDTypes(dtype1, dtype2));
 
-  const result = ArrayStorage.zeros(outputShape, resultDtype);
+  const result = ArrayStorage.empty(outputShape, resultDtype);
   const resultData = result.data;
 
   const LOG2_E = Math.LOG2E; // log2(e)
@@ -784,10 +896,9 @@ function logaddexp2Scalar(storage: ArrayStorage, x2: number): ArrayStorage {
   const size = storage.size;
   const contiguous = storage.isCContiguous;
 
-  // Always promote to float64 for logaddexp2
-  const resultDtype = dtype === 'float32' ? 'float32' : 'float64';
+  const resultDtype = mathResultDtype(dtype);
 
-  const result = ArrayStorage.zeros(shape, resultDtype);
+  const result = ArrayStorage.empty(shape, resultDtype);
   const resultData = result.data;
 
   const LOG2_E = Math.LOG2E;

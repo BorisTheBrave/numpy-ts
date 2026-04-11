@@ -99,10 +99,7 @@ export function select(
   return up(core.select(condlist, choicelist, defaultVal));
 }
 
-export function indices(
-  dimensions: number[],
-  dtype: 'int32' | 'int64' | 'float64' = 'int32'
-): NDArray {
+export function indices(dimensions: number[], dtype: string = 'float64'): NDArray {
   return up(core.indices(dimensions, dtype));
 }
 
@@ -144,7 +141,7 @@ export function triu_indices_from(a: NDArrayCore, k: number = 0): NDArray[] {
 
 export function mask_indices(
   n: number,
-  mask_func: (n: number, k: number) => NDArrayCore,
+  mask_func: (m: NDArrayCore, k: number) => NDArrayCore,
   k: number = 0
 ): NDArray[] {
   return core.mask_indices(n, mask_func, k).map(up);
@@ -538,7 +535,7 @@ export function ones(shape: number[], dtype: DType = DEFAULT_DTYPE): NDArray {
 }
 
 /**
- * Create an uninitialized array (zeros in JS)
+ * Create an uninitialized array
  */
 export function empty(shape: number[], dtype: DType = DEFAULT_DTYPE): NDArray {
   return up(core.empty(shape, dtype));
@@ -565,12 +562,7 @@ export function array(data: unknown, dtype?: DType): NDArray {
 /**
  * Create array with evenly spaced values within a given interval
  */
-export function arange(
-  start: number,
-  stop?: number,
-  step: number = 1,
-  dtype: DType = DEFAULT_DTYPE
-): NDArray {
+export function arange(start: number, stop?: number, step: number = 1, dtype?: DType): NDArray {
   return up(core.arange(start, stop, step, dtype));
 }
 
@@ -1429,7 +1421,10 @@ export function trunc(x: NDArrayCore): NDArray {
   return up(core.trunc(x));
 }
 
-/** Test if elements in ar1 are in ar2 (deprecated, use isin) */
+/**
+ * Test if elements in ar1 are in ar2.
+ * @deprecated Use {@link isin} instead. `in1d` follows NumPy's deprecation and will be removed in a future release.
+ */
 export function in1d(ar1: NDArrayCore, ar2: NDArrayCore): NDArray {
   return up(core.in1d(ar1, ar2));
 }
@@ -1751,7 +1746,7 @@ export function trapezoid(
   x?: NDArrayCore,
   dx?: number,
   axis?: number
-): NDArray | number {
+): NDArray | number | Complex {
   const r = core.trapezoid(y, x, dx, axis);
   return r instanceof NDArrayCore ? up(r) : r;
 }
@@ -1898,7 +1893,6 @@ export {
   var_,
   cumulative_sum,
   cumulative_prod,
-  round_,
   unique,
   unique_all,
   unique_counts,
@@ -1944,3 +1938,7 @@ export {
   tofile,
   fill,
 } from '../core';
+
+// WASM configuration
+export { wasmConfig } from '../common/wasm/config';
+export { configureWasm } from '../common/wasm/runtime';

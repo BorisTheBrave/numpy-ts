@@ -74,6 +74,20 @@ export fn gradient_i64(a: [*]const i64, out: [*]f64, N: u32, h: f64) void {
     out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
 }
 
+/// 1D gradient for u64 input → f64 output (scalar loop).
+export fn gradient_u64(a: [*]const u64, out: [*]f64, N: u32, h: f64) void {
+    if (N < 2) return;
+    out[0] = (@as(f64, @floatFromInt(a[1])) - @as(f64, @floatFromInt(a[0]))) / h;
+    const h2 = 2.0 * h;
+    var i: u32 = 1;
+    while (i < N - 1) : (i += 1) {
+        const vp = @as(f64, @floatFromInt(a[i + 1]));
+        const vm = @as(f64, @floatFromInt(a[i - 1]));
+        out[i] = (vp - vm) / h2;
+    }
+    out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
+}
+
 /// 1D gradient for i32 input → f64 output.
 export fn gradient_i32(a: [*]const i32, out: [*]f64, N: u32, h: f64) void {
     if (N < 2) return;
@@ -88,6 +102,20 @@ export fn gradient_i32(a: [*]const i32, out: [*]f64, N: u32, h: f64) void {
         out[i] = (vp - vm) / h2;
     }
 
+    out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
+}
+
+/// 1D gradient for u32 input → f64 output.
+export fn gradient_u32(a: [*]const u32, out: [*]f64, N: u32, h: f64) void {
+    if (N < 2) return;
+    out[0] = (@as(f64, @floatFromInt(a[1])) - @as(f64, @floatFromInt(a[0]))) / h;
+    const h2 = 2.0 * h;
+    var i: u32 = 1;
+    while (i < N - 1) : (i += 1) {
+        const vp = @as(f64, @floatFromInt(a[i + 1]));
+        const vm = @as(f64, @floatFromInt(a[i - 1]));
+        out[i] = (vp - vm) / h2;
+    }
     out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
 }
 
@@ -108,6 +136,20 @@ export fn gradient_i16(a: [*]const i16, out: [*]f64, N: u32, h: f64) void {
     out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
 }
 
+/// 1D gradient for u16 input → f64 output.
+export fn gradient_u16(a: [*]const u16, out: [*]f64, N: u32, h: f64) void {
+    if (N < 2) return;
+    out[0] = (@as(f64, @floatFromInt(a[1])) - @as(f64, @floatFromInt(a[0]))) / h;
+    const h2 = 2.0 * h;
+    var i: u32 = 1;
+    while (i < N - 1) : (i += 1) {
+        const vp = @as(f64, @floatFromInt(a[i + 1]));
+        const vm = @as(f64, @floatFromInt(a[i - 1]));
+        out[i] = (vp - vm) / h2;
+    }
+    out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
+}
+
 /// 1D gradient for i8 input → f64 output.
 export fn gradient_i8(a: [*]const i8, out: [*]f64, N: u32, h: f64) void {
     if (N < 2) return;
@@ -122,6 +164,20 @@ export fn gradient_i8(a: [*]const i8, out: [*]f64, N: u32, h: f64) void {
         out[i] = (vp - vm) / h2;
     }
 
+    out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
+}
+
+/// 1D gradient for u8 input → f64 output.
+export fn gradient_u8(a: [*]const u8, out: [*]f64, N: u32, h: f64) void {
+    if (N < 2) return;
+    out[0] = (@as(f64, @floatFromInt(a[1])) - @as(f64, @floatFromInt(a[0]))) / h;
+    const h2 = 2.0 * h;
+    var i: u32 = 1;
+    while (i < N - 1) : (i += 1) {
+        const vp = @as(f64, @floatFromInt(a[i + 1]));
+        const vm = @as(f64, @floatFromInt(a[i - 1]));
+        out[i] = (vp - vm) / h2;
+    }
     out[N - 1] = (@as(f64, @floatFromInt(a[N - 1])) - @as(f64, @floatFromInt(a[N - 2]))) / h;
 }
 
@@ -393,4 +449,44 @@ test "gradient_i64 N=2 edge case" {
     gradient_i64(&a, &out, 2, 1.0);
     try testing.expectApproxEqAbs(out[0], 4.0, 1e-10);
     try testing.expectApproxEqAbs(out[1], 4.0, 1e-10);
+}
+
+test "gradient_u64 basic" {
+    const testing = @import("std").testing;
+    const a = [_]u64{ 0, 2, 4 };
+    var out: [3]f64 = undefined;
+    gradient_u64(&a, &out, 3, 1.0);
+    try testing.expectApproxEqAbs(out[0], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[1], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[2], 2.0, 1e-10);
+}
+
+test "gradient_u32 basic" {
+    const testing = @import("std").testing;
+    const a = [_]u32{ 0, 2, 4 };
+    var out: [3]f64 = undefined;
+    gradient_u32(&a, &out, 3, 1.0);
+    try testing.expectApproxEqAbs(out[0], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[1], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[2], 2.0, 1e-10);
+}
+
+test "gradient_u16 basic" {
+    const testing = @import("std").testing;
+    const a = [_]u16{ 0, 2, 4 };
+    var out: [3]f64 = undefined;
+    gradient_u16(&a, &out, 3, 1.0);
+    try testing.expectApproxEqAbs(out[0], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[1], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[2], 2.0, 1e-10);
+}
+
+test "gradient_u8 basic" {
+    const testing = @import("std").testing;
+    const a = [_]u8{ 0, 2, 4 };
+    var out: [3]f64 = undefined;
+    gradient_u8(&a, &out, 3, 1.0);
+    try testing.expectApproxEqAbs(out[0], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[1], 2.0, 1e-10);
+    try testing.expectApproxEqAbs(out[2], 2.0, 1e-10);
 }

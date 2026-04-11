@@ -8,22 +8,27 @@
  * inner(A[M,K], B[N,K]) → C[M,N] where C[i,j] = sum_k A[i,k] * B[j,k]
  */
 
+import * as floatBase from './bins/inner_float.wasm';
+import * as floatRelaxed from './bins/inner_float-relaxed.wasm';
+import { inner_i64, inner_i32, inner_i16, inner_i8 } from './bins/inner_int.wasm';
+import { useRelaxedKernels } from './detect';
 import {
-  inner_f64,
-  inner_f32,
-  inner_c128,
-  inner_c64,
-  inner_i64,
-  inner_i32,
-  inner_i16,
-  inner_i8,
-} from './bins/inner.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+  wasmMalloc,
+  resetScratchAllocator,
+  resolveInputPtr,
+  scratchAlloc,
+  getSharedMemory,
+} from './runtime';
 import { ArrayStorage } from '../storage';
 import { promoteDTypes, type DType, type TypedArray } from '../dtype';
 import { Complex } from '../complex';
 
 import { wasmConfig } from './config';
+
+let _float: typeof floatBase | null = null;
+function float(): typeof floatBase {
+  return (_float ??= useRelaxedKernels() ? floatRelaxed : floatBase);
+}
 
 // Minimum total elements (M*K + N*K) for WASM to be worth the copy overhead.
 const BASE_THRESHOLD = 256;
@@ -37,14 +42,22 @@ type WasmInnerFn = (
   K: number
 ) => void;
 
+type WasmComplexInnerFn = (
+  aPtr: number,
+  bPtr: number,
+  cPtr: number,
+  M: number,
+  N: number,
+  K: number,
+  scratchPtr: number
+) => void;
+
 // Dtype -> WASM kernel function
-// Signed and unsigned integer types share the same kernel per bit-width
-// (wrapping add/mul produce identical bits regardless of sign interpretation).
+// Complex types use separate map with scratch parameter.
 const wasmKernels: Partial<Record<DType, WasmInnerFn>> = {
-  float64: inner_f64,
-  float32: inner_f32,
-  complex128: inner_c128,
-  complex64: inner_c64,
+  float64: (...a) => float().inner_f64(...a),
+  float32: (...a) => float().inner_f32(...a),
+  // float16 excluded: overflow mismatch with NumPy
   int64: inner_i64,
   uint64: inner_i64,
   int32: inner_i32,
@@ -55,11 +68,18 @@ const wasmKernels: Partial<Record<DType, WasmInnerFn>> = {
   uint8: inner_i8,
 };
 
+// Complex types: deinterleave → 3 real inner products (Gauss trick) → combine.
+const complexKernels: Partial<Record<DType, WasmComplexInnerFn>> = {
+  complex64: (...a) => float().inner_c64(...a),
+  complex128: (...a) => float().inner_c128(...a),
+};
+
 // Dtype -> TypedArray constructor
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
 const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   float64: Float64Array,
   float32: Float32Array,
+  // float16: excluded
   complex128: Float64Array, // interleaved re/im
   complex64: Float32Array,
   int64: BigInt64Array,
@@ -95,8 +115,9 @@ export function wasmInner(
 
   const resultDtype = promoteDTypes(a.dtype, b.dtype);
   const kernel = wasmKernels[resultDtype];
+  const complexKernel = complexKernels[resultDtype];
   const Ctor = ctorMap[resultDtype];
-  if (!kernel || !Ctor) return null;
+  if ((!kernel && !complexKernel) || !Ctor) return null;
 
   const factor = complexFactor[resultDtype] ?? 1;
 
@@ -111,48 +132,100 @@ export function wasmInner(
   const totalElements = M * K + N * K;
   if (totalElements < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const bytesPerElement = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = M * K * factor * bytesPerElement;
-  const bBytes = N * K * factor * bytesPerElement;
-  const outBytes = M * N * factor * bytesPerElement;
+  const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
+  const outElements = M * N * factor;
+  const outBytes = outElements * bpe;
 
-  ensureMemory(aBytes + bBytes + outBytes);
-  resetAllocator();
+  // For scalar result (1D · 1D), use scratch for output
+  const isScalar = a.ndim === 1 && b.ndim === 1;
 
-  // Get raw data
-  const aData = a.data.subarray(
-    a.offset * factor,
-    a.offset * factor + M * K * factor
-  ) as TypedArray;
-  const bData = b.data.subarray(
-    b.offset * factor,
-    b.offset * factor + N * K * factor
-  ) as TypedArray;
+  if (isScalar) {
+    wasmConfig.wasmCallCount++;
+    resetScratchAllocator();
 
-  const aPtr = copyIn(aData);
-  const bPtr = copyIn(bData);
-  const outPtr = alloc(outBytes);
+    const aPtr = resolveInputPtr(
+      a.data,
+      a.isWasmBacked,
+      a.wasmPtr,
+      a.offset * factor,
+      M * K * factor,
+      bpe
+    );
+    const bPtr = resolveInputPtr(
+      b.data,
+      b.isWasmBacked,
+      b.wasmPtr,
+      b.offset * factor,
+      N * K * factor,
+      bpe
+    );
+    const outPtr = scratchAlloc(outBytes);
 
-  kernel(aPtr, bPtr, outPtr, M, N, K);
+    if (complexKernel) {
+      const scratchElements = 2 * M * K + 2 * N * K + 3 * M * N;
+      const scratchBytes = scratchElements * bpe;
+      const scratchPtr = scratchAlloc(scratchBytes);
+      complexKernel(aPtr, bPtr, outPtr, M, N, K, scratchPtr);
+    } else {
+      kernel!(aPtr, bPtr, outPtr, M, N, K);
+    }
 
-  const outData = copyOut(
-    outPtr,
-    M * N * factor,
-    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
-  );
+    const mem = getSharedMemory();
+    const outView = new (Ctor as unknown as new (
+      buffer: ArrayBuffer,
+      byteOffset: number,
+      length: number
+    ) => TypedArray)(mem.buffer, outPtr, outElements);
 
-  // 1D · 1D → scalar
-  if (a.ndim === 1 && b.ndim === 1) {
     if (factor === 2) {
       return new Complex(
-        Number((outData as Float64Array | Float32Array)[0]!),
-        Number((outData as Float64Array | Float32Array)[1]!)
+        Number((outView as Float64Array | Float32Array)[0]!),
+        Number((outView as Float64Array | Float32Array)[1]!)
       );
     }
-    return (outData as Float64Array | Float32Array)[0]!;
+    return (outView as Float64Array | Float32Array)[0]!;
+  }
+
+  // Array result
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
+
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
+
+  const aPtr = resolveInputPtr(
+    a.data,
+    a.isWasmBacked,
+    a.wasmPtr,
+    a.offset * factor,
+    M * K * factor,
+    bpe
+  );
+  const bPtr = resolveInputPtr(
+    b.data,
+    b.isWasmBacked,
+    b.wasmPtr,
+    b.offset * factor,
+    N * K * factor,
+    bpe
+  );
+
+  if (complexKernel) {
+    const scratchElements = 2 * M * K + 2 * N * K + 3 * M * N;
+    const scratchBytes = scratchElements * bpe;
+    const scratchPtr = scratchAlloc(scratchBytes);
+    complexKernel(aPtr, bPtr, outRegion.ptr, M, N, K, scratchPtr);
+  } else {
+    kernel!(aPtr, bPtr, outRegion.ptr, M, N, K);
   }
 
   // Build result shape: a.shape[:-1] + b.shape[:-1]
   const resultShape = [...a.shape.slice(0, -1), ...b.shape.slice(0, -1)];
-  return ArrayStorage.fromData(outData, resultShape, resultDtype);
+  return ArrayStorage.fromWasmRegion(
+    resultShape,
+    resultDtype,
+    outRegion,
+    outElements,
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+  );
 }

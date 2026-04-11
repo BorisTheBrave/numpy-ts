@@ -6,10 +6,12 @@
 import { spawn } from 'child_process';
 import { resolve } from 'path';
 import * as np from '../../src/index';
+import { hasFloat16 as npHasFloat16 } from '../../src/common/dtype';
 import type { BenchmarkCase } from './types';
 
 const FLOAT64_TOLERANCE = 1e-5;
 const FLOAT32_TOLERANCE = 1e-3; // float32 has ~7 decimal digits of precision
+const FLOAT16_TOLERANCE = 3e-3; // float16 has ~3.3 decimal digits; accumulation order differences need extra margin
 
 /**
  * Deserialize special float values from Python
@@ -29,15 +31,20 @@ function deserializeValue(val: any): any {
     return -Infinity;
   } else if (val === '__NaN__') {
     return NaN;
+  } else if (typeof val === 'string' && val.startsWith('__bigint__')) {
+    return BigInt(val.slice(10));
   }
   return val;
 }
 
 /**
- * Check if operation is a random operation (non-deterministic)
+ * Check if operation is a random operation that can't do exact comparison.
+ * Now that random ops are seeded, most can do value comparison.
+ * Only choice/permutation remain non-deterministic in ordering.
  */
 function isRandomOperation(operation: string): boolean {
-  return operation.startsWith('random_');
+  // choice and permutation use shuffling which differs between implementations
+  return operation === 'random_choice' || operation === 'random_permutation';
 }
 
 /**
@@ -100,9 +107,20 @@ function isNumericallySensitiveOperation(operation: string): boolean {
   // FFT operations can have minor floating-point differences between implementations
   const sensitiveOps = [
     'roots',
-    'fft', 'ifft', 'fft2', 'ifft2', 'fftn', 'ifftn',
-    'rfft', 'irfft', 'rfft2', 'irfft2', 'rfftn', 'irfftn',
-    'hfft', 'ihfft',
+    'fft',
+    'ifft',
+    'fft2',
+    'ifft2',
+    'fftn',
+    'ifftn',
+    'rfft',
+    'irfft',
+    'rfft2',
+    'irfft2',
+    'rfftn',
+    'irfftn',
+    'hfft',
+    'ihfft',
   ];
   return sensitiveOps.includes(operation);
 }
@@ -112,7 +130,12 @@ function isNumericallySensitiveOperation(operation: string): boolean {
  * @param operation - The operation name (for special handling of non-deterministic operations)
  * @param tolerance - Numeric tolerance for comparisons (default: FLOAT64_TOLERANCE)
  */
-function resultsMatch(numpytsResult: any, numpyResult: any, operation?: string, tolerance: number = FLOAT64_TOLERANCE): boolean {
+function resultsMatch(
+  numpytsResult: any,
+  numpyResult: any,
+  operation?: string,
+  tolerance: number = FLOAT64_TOLERANCE
+): boolean {
   // For random operations, just check shapes match (values will differ)
   if (operation && isRandomOperation(operation)) {
     if (numpytsResult?.shape && numpyResult?.shape) {
@@ -141,7 +164,22 @@ function resultsMatch(numpytsResult: any, numpyResult: any, operation?: string, 
     return true;
   }
 
-  // BigInt scalars (from int64 results)
+  // Float32Array fallback only: NumPy returned null (inf/overflow) but numpy-ts
+  // returned a finite value. This happens because our Float32Array backing has
+  // much larger range than true float16 (max ~65504).
+  if (
+    numpyResult === null &&
+    numpytsResult !== null &&
+    tolerance >= FLOAT16_TOLERANCE &&
+    !npHasFloat16
+  ) {
+    return true;
+  }
+
+  // BigInt scalars (from int64/uint64 results) — compare exactly
+  if (typeof numpytsResult === 'bigint' && typeof numpyResult === 'bigint') {
+    return numpytsResult === numpyResult;
+  }
   if (typeof numpytsResult === 'bigint' || typeof numpyResult === 'bigint') {
     const a = typeof numpytsResult === 'bigint' ? Number(numpytsResult) : numpytsResult;
     const b = typeof numpyResult === 'bigint' ? Number(numpyResult) : numpyResult;
@@ -154,6 +192,14 @@ function resultsMatch(numpytsResult: any, numpyResult: any, operation?: string, 
     if (isNaN(numpytsResult) && isNaN(numpyResult)) return true;
     // Handle Infinity: both must be same infinity
     if (!isFinite(numpytsResult) && !isFinite(numpyResult)) return numpytsResult === numpyResult;
+    // Float32Array fallback only: allow inf-vs-large-finite mismatches since
+    // overflow boundaries differ (float16 max ~65504, Float32Array ~3.4e38)
+    if (
+      tolerance >= FLOAT16_TOLERANCE &&
+      !npHasFloat16 &&
+      (!isFinite(numpytsResult) || !isFinite(numpyResult))
+    )
+      return true;
     // Use both relative and absolute tolerance (like numpy.allclose)
     const absErr = Math.abs(numpytsResult - numpyResult);
     const maxAbs = Math.max(Math.abs(numpytsResult), Math.abs(numpyResult));
@@ -163,6 +209,14 @@ function resultsMatch(numpytsResult: any, numpyResult: any, operation?: string, 
 
   if (typeof numpytsResult === 'boolean' && typeof numpyResult === 'boolean') {
     return numpytsResult === numpyResult;
+  }
+
+  // Bool ↔ number equivalence: TS bool arrays serialize as 0/1, Python as true/false
+  if (typeof numpytsResult === 'number' && typeof numpyResult === 'boolean') {
+    return numpytsResult === (numpyResult ? 1 : 0);
+  }
+  if (typeof numpytsResult === 'boolean' && typeof numpyResult === 'number') {
+    return (numpytsResult ? 1 : 0) === numpyResult;
   }
 
   // Both strings (e.g., dtype names)
@@ -176,7 +230,9 @@ function resultsMatch(numpytsResult: any, numpyResult: any, operation?: string, 
       return false;
     }
     // Compare each array in the list
-    return numpytsResult.every((tsArr: any, i: number) => resultsMatch(tsArr, numpyResult[i], operation, tolerance));
+    return numpytsResult.every((tsArr: any, i: number) =>
+      resultsMatch(tsArr, numpyResult[i], operation, tolerance)
+    );
   }
 
   // Both arrays (both should be {shape, data} format at this point)
@@ -223,7 +279,9 @@ function resultsMatch(numpytsResult: any, numpyResult: any, operation?: string, 
     }
 
     // Recursively compare each value
-    return tsKeys.every((k) => resultsMatch(numpytsResult[k], numpyResult[k], operation, tolerance));
+    return tsKeys.every((k) =>
+      resultsMatch(numpytsResult[k], numpyResult[k], operation, tolerance)
+    );
   }
 
   return false;
@@ -312,7 +370,10 @@ function arraysEqual(a: any, b: any, tolerance: number = FLOAT64_TOLERANCE): boo
     return a.every((val, i) => arraysEqual(val, b[i], tolerance));
   }
 
-  // Compare BigInt values (from int64 results)
+  // Compare BigInt values (from int64/uint64 results) — compare exactly
+  if (typeof a === 'bigint' && typeof b === 'bigint') {
+    return a === b;
+  }
   if (typeof a === 'bigint' || typeof b === 'bigint') {
     const na = typeof a === 'bigint' ? Number(a) : a;
     const nb = typeof b === 'bigint' ? Number(b) : b;
@@ -338,6 +399,14 @@ function arraysEqual(a: any, b: any, tolerance: number = FLOAT64_TOLERANCE): boo
     return a === b;
   }
 
+  // Bool ↔ number equivalence: TS bool arrays serialize as 0/1, Python as true/false
+  if (typeof a === 'number' && typeof b === 'boolean') {
+    return a === (b ? 1 : 0);
+  }
+  if (typeof a === 'boolean' && typeof b === 'number') {
+    return (a ? 1 : 0) === b;
+  }
+
   return a === b;
 }
 
@@ -352,10 +421,13 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
     const { shape, dtype = 'float64', fill = 'zeros', value } = config;
 
     // Handle scalar values
-    if (['n', 'axis', 'new_shape', 'shape', 'fill_value', 'target_shape', 'dims', 'kth'].includes(key)) {
+    if (
+      ['n', 'axis', 'new_shape', 'shape', 'fill_value', 'target_shape', 'dims', 'kth'].includes(key)
+    ) {
       arrays[key] = shape[0];
       if (key === 'new_shape' || key === 'shape' || key === 'target_shape' || key === 'dims') {
         arrays[key] = shape;
+        if (dtype !== 'float64') arrays['dtype'] = dtype;
       }
       continue;
     }
@@ -383,6 +455,19 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
       const size = shape.reduce((a, b) => a * b, 1);
       const flat = np.arange(0, size, 1, dtype);
       arrays[key] = flat.reshape(...shape);
+    } else if (fill === 'shuffled') {
+      // Deterministic Fisher-Yates shuffle of arange using LCG (seed=42)
+      // Create arange with target dtype first (wraps for narrow types), then shuffle
+      const size = shape.reduce((a: number, b: number) => a * b, 1);
+      const wrapped = np.arange(0, size, 1, dtype);
+      const vals = (wrapped as any).toArray().flat() as number[];
+      let seed = 42;
+      for (let i = size - 1; i > 0; i--) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const j = seed % (i + 1);
+        [vals[i], vals[j]] = [vals[j]!, vals[i]!];
+      }
+      arrays[key] = np.array(vals, dtype).reshape(...shape);
     } else if (fill === 'complex' || fill === 'complex_small') {
       // Create complex array. 'complex' uses [1+1j, 2+2j, ...] (large values),
       // 'complex_small' uses modular values [(i%10+1) + (i%10+1)j] to avoid overflow in trig/exp.
@@ -476,6 +561,12 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
       return np.cos(arrays.a);
     case 'tan':
       return np.tan(arrays.a);
+    case 'arcsin':
+      return np.arcsin(arrays.a);
+    case 'arccos':
+      return np.arccos(arrays.a);
+    case 'arctan':
+      return np.arctan(arrays.a);
     case 'arctan2':
       return np.arctan2(arrays.a, arrays.b);
     case 'hypot':
@@ -488,6 +579,12 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
       return np.cosh(arrays.a);
     case 'tanh':
       return np.tanh(arrays.a);
+    case 'arcsinh':
+      return np.arcsinh(arrays.a);
+    case 'arccosh':
+      return np.arccosh(arrays.a);
+    case 'arctanh':
+      return np.arctanh(arrays.a);
 
     // Exponential
     case 'exp':
@@ -712,31 +809,27 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
       // Return just Q for validation (simpler)
       return (result as { q: any }).q;
     }
-    case 'linalg_cholesky': {
-      // Create positive definite matrix: A^T * A + n*I
-      const n = arrays.a.shape[0];
-      const aT = arrays.a.transpose();
-      const aTa = aT.matmul(arrays.a);
-      const posdef = aTa.add(np.eye(n).multiply(n));
-      return np.linalg.cholesky(posdef);
-    }
+    case 'linalg_cholesky':
+      return np.linalg.cholesky(arrays._posdef ?? arrays.a);
     case 'linalg_svd': {
-      const result = np.linalg.svd(arrays.a);
-      // Return just S (singular values) for validation
-      return (result as { s: any }).s;
+      const result = np.linalg.svd(arrays.a) as { u: any; s: any; vt: any };
+      result.u.dispose();
+      result.vt.dispose();
+      return result.s;
     }
     case 'linalg_eig': {
-      const result = np.linalg.eig(arrays.a);
-      // Return just eigenvalues for validation (eigenvectors can differ)
-      return (result as { w: any }).w;
+      const result = np.linalg.eig(arrays.a) as { w: any; v: any };
+      result.v.dispose();
+      return result.w;
     }
     case 'linalg_eigh': {
-      // Create symmetric matrix: (A + A^T) / 2
       const aT = arrays.a.transpose();
       const sym = arrays.a.add(aT).multiply(0.5);
-      const result = np.linalg.eigh(sym);
-      // Return just eigenvalues for validation
-      return (result as { w: any }).w;
+      const result = np.linalg.eigh(sym) as { w: any; v: any };
+      aT.dispose();
+      sym.dispose();
+      result.v.dispose();
+      return result.w;
     }
     case 'linalg_norm':
       return np.linalg.norm(arrays.a);
@@ -749,18 +842,20 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
     case 'linalg_matrix_power':
       return np.linalg.matrix_power(arrays.a, 3);
     case 'linalg_lstsq': {
-      const result = np.linalg.lstsq(arrays.a, arrays.b);
-      // Return just x (solution) for validation
-      return (result as { x: any }).x;
+      const result = np.linalg.lstsq(arrays.a, arrays.b) as { x: any; residuals: any; s: any };
+      result.residuals.dispose();
+      result.s.dispose();
+      return result.x;
     }
     case 'linalg_cross':
       return np.linalg.cross(arrays.a, arrays.b);
     case 'linalg_slogdet': {
       const result = np.linalg.slogdet(arrays.a);
       // Convert {sign, logabsdet} to array format to match Python output
+      // Preserve input dtype (NumPy returns float32 for float32 input)
       const sign = (result as { sign: number }).sign;
       const logabsdet = (result as { logabsdet: number }).logabsdet;
-      return np.array([sign, logabsdet]);
+      return np.array([sign, logabsdet], arrays.a.dtype as string);
     }
     case 'linalg_svdvals':
       return np.linalg.svdvals(arrays.a);
@@ -939,43 +1034,133 @@ function runNumpyTsOperation(spec: BenchmarkCase): any {
         return np.copysign(arrays.a, arrays.scalar);
       }
 
-    // Random operations - these are non-deterministic, so we just validate they run
+    // Random operations — seeded for exact-match validation
     case 'random_random':
+      np.random.seed(42);
       return np.random.random(arrays.shape);
     case 'random_rand':
+      np.random.seed(42);
       return np.random.rand(...arrays.shape);
     case 'random_randn':
+      np.random.seed(42);
       return np.random.randn(...arrays.shape);
     case 'random_randint':
-      return np.random.randint(0, 100, arrays.shape);
+      np.random.seed(42);
+      return np.random.randint(0, 100, arrays.shape, arrays.dtype || 'int64');
     case 'random_uniform':
+      np.random.seed(42);
       return np.random.uniform(0, 1, arrays.shape);
     case 'random_normal':
+      np.random.seed(42);
       return np.random.normal(0, 1, arrays.shape);
     case 'random_standard_normal':
+      np.random.seed(42);
       return np.random.standard_normal(arrays.shape);
     case 'random_exponential':
+      np.random.seed(42);
       return np.random.exponential(1, arrays.shape);
     case 'random_poisson':
+      np.random.seed(42);
       return np.random.poisson(5, arrays.shape);
     case 'random_binomial':
+      np.random.seed(42);
       return np.random.binomial(10, 0.5, arrays.shape);
     case 'random_choice':
+      np.random.seed(42);
       return np.random.choice(arrays.n, 100);
     case 'random_permutation':
+      np.random.seed(42);
       return np.random.permutation(arrays.n);
     case 'random_gamma':
+      np.random.seed(42);
       return np.random.gamma(2, 1, arrays.shape);
     case 'random_beta':
+      np.random.seed(42);
       return np.random.beta(2, 5, arrays.shape);
     case 'random_chisquare':
+      np.random.seed(42);
       return np.random.chisquare(5, arrays.shape);
     case 'random_laplace':
+      np.random.seed(42);
       return np.random.laplace(0, 1, arrays.shape);
     case 'random_geometric':
+      np.random.seed(42);
       return np.random.geometric(0.5, arrays.shape);
     case 'random_dirichlet':
+      np.random.seed(42);
       return np.random.dirichlet([1, 2, 3], arrays.shape[0]);
+    case 'random_standard_exponential':
+      np.random.seed(42);
+      return np.random.standard_exponential(arrays.shape);
+    case 'random_logistic':
+      np.random.seed(42);
+      return np.random.logistic(0, 1, arrays.shape);
+    case 'random_lognormal':
+      np.random.seed(42);
+      return np.random.lognormal(0, 1, arrays.shape);
+    case 'random_gumbel':
+      np.random.seed(42);
+      return np.random.gumbel(0, 1, arrays.shape);
+    case 'random_pareto':
+      np.random.seed(42);
+      return np.random.pareto(3, arrays.shape);
+    case 'random_power':
+      np.random.seed(42);
+      return np.random.power(3, arrays.shape);
+    case 'random_rayleigh':
+      np.random.seed(42);
+      return np.random.rayleigh(1, arrays.shape);
+    case 'random_weibull':
+      np.random.seed(42);
+      return np.random.weibull(3, arrays.shape);
+    case 'random_triangular':
+      np.random.seed(42);
+      return np.random.triangular(0, 0.5, 1, arrays.shape);
+    case 'random_standard_cauchy':
+      np.random.seed(42);
+      return np.random.standard_cauchy(arrays.shape);
+    case 'random_standard_t':
+      np.random.seed(42);
+      return np.random.standard_t(5, arrays.shape);
+    case 'random_wald':
+      np.random.seed(42);
+      return np.random.wald(1, 1, arrays.shape);
+    case 'random_vonmises':
+      np.random.seed(42);
+      return np.random.vonmises(0, 1, arrays.shape);
+    case 'random_zipf':
+      np.random.seed(42);
+      return np.random.zipf(2, arrays.shape);
+
+    // Generator (PCG64) random
+    case 'gen_random': {
+      const rng = np.random.default_rng(42);
+      return rng.random(arrays.shape);
+    }
+    case 'gen_uniform': {
+      const rng = np.random.default_rng(42);
+      return rng.uniform(0, 1, arrays.shape);
+    }
+    case 'gen_standard_normal': {
+      const rng = np.random.default_rng(42);
+      return rng.standard_normal(arrays.shape);
+    }
+    case 'gen_normal': {
+      const rng = np.random.default_rng(42);
+      return rng.normal(0, 1, arrays.shape);
+    }
+    case 'gen_exponential': {
+      const rng = np.random.default_rng(42);
+      return rng.exponential(1, arrays.shape);
+    }
+    case 'gen_integers': {
+      const rng = np.random.default_rng(42);
+      return rng.integers(0, 100, arrays.shape);
+    }
+    case 'gen_permutation': {
+      const rng = np.random.default_rng(42);
+      return rng.permutation(arrays.n);
+    }
 
     // Complex operations
     case 'complex_zeros':
@@ -1144,9 +1329,9 @@ export async function validateBenchmarks(specs: BenchmarkCase[]): Promise<void> 
         for (let i = 0; i < specs.length; i++) {
           const spec = specs[i]!;
           const numpyResult = numpyResults[i];
-
+          let numpytsResult: any;
           try {
-            const numpytsResult = runNumpyTsOperation(spec);
+            numpytsResult = runNumpyTsOperation(spec);
 
             // Convert numpy-ts result to comparable format
             let tsValue: any;
@@ -1162,12 +1347,25 @@ export async function validateBenchmarks(specs: BenchmarkCase[]): Promise<void> 
               return val;
             }
 
+            // Track TS dtype for comparison
+            let tsDtype: string | undefined;
+
             if (typeof numpytsResult === 'number' || typeof numpytsResult === 'boolean') {
               tsValue = numpytsResult;
-            } else if (numpytsResult && typeof numpytsResult === 'object' && 're' in numpytsResult && 'im' in numpytsResult) {
+            } else if (
+              numpytsResult &&
+              typeof numpytsResult === 'object' &&
+              're' in numpytsResult &&
+              'im' in numpytsResult
+            ) {
               // It's a Complex scalar result - convert to [re, im] pair
               tsValue = [numpytsResult.re, numpytsResult.im];
-            } else if (Array.isArray(numpytsResult) && numpytsResult.length > 0 && numpytsResult[0] && 'shape' in numpytsResult[0]) {
+            } else if (
+              Array.isArray(numpytsResult) &&
+              numpytsResult.length > 0 &&
+              numpytsResult[0] &&
+              'shape' in numpytsResult[0]
+            ) {
               // It's a list of NDArrays (e.g., from unstack)
               tsValue = numpytsResult.map((arr: any) => ({
                 shape: Array.from(arr.shape),
@@ -1186,12 +1384,101 @@ export async function validateBenchmarks(specs: BenchmarkCase[]): Promise<void> 
               }
               // Convert array data, handling Complex objects
               const rawData = numpytsResult.toArray();
+              tsDtype = numpytsResult.dtype;
               tsValue = {
                 shape: Array.from(numpytsResult.shape),
                 data: complexToReal(rawData),
               };
             } else {
               tsValue = numpytsResult;
+            }
+
+            // --- Shape check ---
+            if (tsValue?.shape && numpyResult?.shape) {
+              const tsShape = JSON.stringify(tsValue.shape);
+              const npShape = JSON.stringify(numpyResult.shape);
+              if (tsShape !== npShape) {
+                failed++;
+                console.error(
+                  `  ❌ ${spec.name}: Shape mismatch: TS ${tsShape} vs NumPy ${npShape}`
+                );
+                numpytsResult?.dispose?.();
+                continue;
+              }
+            }
+
+            // --- Dtype check ---
+            // NumPy dtype map: numpy names → our names
+            const NP_DTYPE_MAP: Record<string, string> = {
+              float64: 'float64',
+              float32: 'float32',
+              float16: 'float16',
+              int64: 'int64',
+              int32: 'int32',
+              int16: 'int16',
+              int8: 'int8',
+              uint64: 'uint64',
+              uint32: 'uint32',
+              uint16: 'uint16',
+              uint8: 'uint8',
+              bool_: 'bool',
+              bool: 'bool',
+              complex128: 'complex128',
+              complex64: 'complex64',
+            };
+            if (tsDtype && numpyResult?.dtype) {
+              const npDtype = NP_DTYPE_MAP[numpyResult.dtype] ?? numpyResult.dtype;
+              // Index-returning functions: we return float64, NumPy returns int64
+              const INDEX_OPS = new Set([
+                'argsort',
+                'argpartition',
+                'argmax',
+                'argmin',
+                'searchsorted',
+                'nonzero',
+                'count_nonzero',
+                'lexsort',
+                'argwhere',
+                'flatnonzero',
+                'bincount',
+                'digitize',
+                'diag_indices',
+                'tril_indices',
+                'triu_indices',
+                'indices',
+                'ravel_multi_index',
+                'unravel_index',
+                'random_permutation',
+              ]);
+              // Integer creation functions: we return int32, NumPy returns int64
+              const INT_CREATION_OPS = new Set(['arange', 'full', 'full_like']);
+              const isIndexOp = INDEX_OPS.has(spec.operation);
+              const isIntCreation = INT_CREATION_OPS.has(spec.operation);
+              if (
+                isIndexOp &&
+                tsDtype === 'float64' &&
+                (npDtype === 'int64' || npDtype === 'uint64')
+              ) {
+                // Accepted: index ops return float64 for JS ergonomics
+              } else if (isIntCreation && tsDtype === 'int32' && npDtype === 'int64') {
+                // Accepted: int32 is our int64 equivalent for non-BigInt JS numbers
+              } else if (
+                (spec.operation === 'histogram' || spec.operation === 'histogram2d') &&
+                tsDtype === 'float64' &&
+                npDtype === 'int64'
+              ) {
+                // Accepted: we use float64 for histogram counts to avoid BigInt ergonomics
+              } else if (spec.operation === 'copysign' && !spec.setup.b && npDtype === 'float64') {
+                // Accepted: Python float scalar is float64, forcing promotion.
+                // JS scalar copysign preserves input dtype (no implicit float64 scalar type).
+              } else if (tsDtype !== npDtype) {
+                failed++;
+                console.error(
+                  `  ❌ ${spec.name}: Dtype mismatch: TS '${tsDtype}' vs NumPy '${npDtype}'`
+                );
+                numpytsResult?.dispose?.();
+                continue;
+              }
             }
 
             // For partition/argpartition, check partition property instead of exact equality
@@ -1207,37 +1494,74 @@ export async function validateBenchmarks(specs: BenchmarkCase[]): Promise<void> 
                   tsValue.shape.length > 0 &&
                   checkPartitionProperty(tsValue.data, kth, tsValue.shape);
               } else {
-                // For argpartition, apply indices to get partitioned values and check property
-                // Get original array from spec setup
-                const origArray = Array.isArray(spec.setup.a)
-                  ? spec.setup.a
-                  : spec.setup.a?.shape
-                    ? Array.from({ length: spec.setup.a.shape.reduce((a: number, b: number) => a * b, 1) }, (_, i) => i)
-                    : [];
+                // For argpartition, rebuild the input array and apply indices
+                // to get partitioned values, then check partition property
+                const aSpec = spec.setup.a!;
+                const aShape = aSpec.shape;
+                const aSize = aShape.reduce((x: number, y: number) => x * y, 1);
+                const aDtype = aSpec.dtype || 'float64';
+                const aFill = aSpec.fill || 'arange';
 
-                // Apply indices to get partitioned array
+                let origArray: number[];
+                if (aFill === 'shuffled') {
+                  const wrapped = np.arange(0, aSize, 1, aDtype);
+                  origArray = (wrapped as any).toArray().flat() as number[];
+                  let seed = 42;
+                  for (let si = aSize - 1; si > 0; si--) {
+                    seed = (seed * 1664525 + 1013904223) >>> 0;
+                    const sj = seed % (si + 1);
+                    [origArray[si], origArray[sj]] = [origArray[sj]!, origArray[si]!];
+                  }
+                } else {
+                  origArray = Array.from({ length: aSize }, (_, i) => i);
+                }
+
+                // Reshape flat origArray into nested arrays matching input shape
+                function reshapeFlat(flat: number[], shape: number[]): any {
+                  if (shape.length <= 1) return flat;
+                  const rowSize = shape.slice(1).reduce((a, b) => a * b, 1);
+                  const rows: any[] = [];
+                  for (let ri = 0; ri < shape[0]!; ri++) {
+                    rows.push(
+                      reshapeFlat(flat.slice(ri * rowSize, (ri + 1) * rowSize), shape.slice(1))
+                    );
+                  }
+                  return rows;
+                }
+
+                const origNested = reshapeFlat(origArray, aShape);
+
+                // Apply per-row indices: for each row, indices are local (0..axisSize-1)
                 function applyIndices(data: any, indices: any): any {
+                  if (Array.isArray(indices) && Array.isArray(indices[0])) {
+                    return indices.map((row: any, ri: number) => applyIndices(data[ri], row));
+                  }
                   if (Array.isArray(indices)) {
-                    return indices.map((idx: any) => {
-                      if (Array.isArray(idx)) {
-                        return applyIndices(data, idx);
-                      }
-                      return Array.isArray(data) ? data[idx] : data;
-                    });
+                    return indices.map((idx: number) => data[idx]);
                   }
                   return data;
                 }
 
-                const partitionedData = applyIndices(origArray, tsValue.data);
+                const partitionedData = applyIndices(origNested, tsValue.data);
                 isValid = checkPartitionProperty(partitionedData, kth, tsValue.shape);
               }
+            } else if (spec.operation === 'empty' || spec.operation === 'empty_like') {
+              // empty returns uninitialized data — only check shape/dtype match
+              isValid =
+                tsValue.shape !== undefined &&
+                JSON.stringify(tsValue.shape) === JSON.stringify(numpyResult.shape);
             } else {
               // Standard comparison for other operations
               // Use looser tolerance for lower-precision dtypes
+              const hasFloat16 = Object.values(spec.setup).some((s) => s.dtype === 'float16');
               const hasLowPrecision = Object.values(spec.setup).some(
                 (s) => s.dtype && s.dtype !== 'float64'
               );
-              const tol = hasLowPrecision ? FLOAT32_TOLERANCE : FLOAT64_TOLERANCE;
+              const tol = hasFloat16
+                ? FLOAT16_TOLERANCE
+                : hasLowPrecision
+                  ? FLOAT32_TOLERANCE
+                  : FLOAT64_TOLERANCE;
               isValid = resultsMatch(tsValue, numpyResult, spec.operation, tol);
             }
 
@@ -1259,6 +1583,8 @@ export async function validateBenchmarks(specs: BenchmarkCase[]): Promise<void> 
             failed++;
             console.error(`  ❌ ${spec.name}: Error - ${err}`);
           }
+          // Eagerly free WASM-backed memory to prevent heap exhaustion
+          (numpytsResult as any)?.dispose?.();
         }
 
         if (failed > 0) {

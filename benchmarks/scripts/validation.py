@@ -31,6 +31,8 @@ def setup_arrays(setup_config):
             arrays[key] = shape[0]
             if key in ["new_shape", "shape", "target_shape", "dims"]:
                 arrays[key] = shape
+                if dtype != "float64":
+                    arrays["dtype"] = dtype
             continue
 
         # Handle indices array
@@ -59,6 +61,19 @@ def setup_arrays(setup_config):
             size = np.prod(shape)
             flat = np.arange(0, size, 1, dtype=np_dtype)
             arrays[key] = flat.reshape(shape)
+        elif fill == "shuffled":
+            # Deterministic Fisher-Yates shuffle of arange using LCG (seed=42)
+            # Must match the JS implementation exactly
+            # Use arange with target dtype first (wraps for narrow types), then shuffle
+            size = int(np.prod(shape))
+            wrapped = np.arange(size, dtype=np_dtype)
+            vals = wrapped.tolist()
+            seed = 42
+            for i in range(size - 1, 0, -1):
+                seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+                j = seed % (i + 1)
+                vals[i], vals[j] = vals[j], vals[i]
+            arrays[key] = np.array(vals, dtype=np_dtype).reshape(shape)
         elif fill in ("complex", "complex_small"):
             # 'complex': [1+1j, 2+2j, ...], 'complex_small': modular values to avoid overflow
             size = np.prod(shape)
@@ -103,8 +118,6 @@ def run_operation(spec):
         result = np.identity(arrays["n"])
     elif operation == "empty":
         result = np.empty(arrays["shape"])
-        # For empty, just return zeros (we can't compare uninitialized data)
-        result = np.zeros(arrays["shape"])
     elif operation == "full":
         result = np.full(arrays["shape"], arrays["fill_value"])
     elif operation == "copy":
@@ -193,6 +206,12 @@ def run_operation(spec):
         result = np.cos(arrays["a"])
     elif operation == "tan":
         result = np.tan(arrays["a"])
+    elif operation == "arcsin":
+        result = np.arcsin(arrays["a"])
+    elif operation == "arccos":
+        result = np.arccos(arrays["a"])
+    elif operation == "arctan":
+        result = np.arctan(arrays["a"])
     elif operation == "arctan2":
         result = np.arctan2(arrays["a"], arrays["b"])
     elif operation == "hypot":
@@ -205,6 +224,12 @@ def run_operation(spec):
         result = np.cosh(arrays["a"])
     elif operation == "tanh":
         result = np.tanh(arrays["a"])
+    elif operation == "arcsinh":
+        result = np.arcsinh(arrays["a"])
+    elif operation == "arccosh":
+        result = np.arccosh(arrays["a"])
+    elif operation == "arctanh":
+        result = np.arctanh(arrays["a"])
 
     # Exponential
     elif operation == "exp":
@@ -273,11 +298,15 @@ def run_operation(spec):
         q, r = np.linalg.qr(arrays["a"])
         result = q  # Return just Q for validation
     elif operation == "linalg_cholesky":
-        # Create positive definite matrix: A^T * A + n*I
-        a = arrays["a"]
-        n = a.shape[0]
-        posdef = a.T @ a + np.eye(n) * n
-        result = np.linalg.cholesky(posdef)
+        # Use pre-computed positive-definite matrix from setup
+        if "_posdef" in arrays:
+            result = np.linalg.cholesky(arrays["_posdef"])
+        else:
+            a = arrays["a"]
+            n = a.shape[0]
+            ata = a.T @ a
+            posdef = ata + np.eye(n, dtype=a.dtype) * np.trace(ata)
+            result = np.linalg.cholesky(posdef)
     elif operation == "linalg_svd":
         u, s, vt = np.linalg.svd(arrays["a"])
         result = s  # Return just singular values for validation
@@ -526,7 +555,7 @@ def run_operation(spec):
     elif operation == "sort":
         result = np.sort(arrays["a"])
     elif operation == "argsort":
-        result = np.argsort(arrays["a"])
+        result = np.argsort(arrays["a"], kind='stable')
     elif operation == "partition":
         kth = arrays.get("kth", 0)
         result = np.partition(arrays["a"], kth)
@@ -589,67 +618,162 @@ def run_operation(spec):
     # Logic operations
     elif operation == "logical_and":
         if "b" in arrays:
-            result = np.logical_and(arrays["a"], arrays["b"]).astype(np.uint8)
+            result = np.logical_and(arrays["a"], arrays["b"])
         else:
-            result = np.logical_and(arrays["a"], arrays["scalar"]).astype(np.uint8)
+            result = np.logical_and(arrays["a"], arrays["scalar"])
     elif operation == "logical_or":
         if "b" in arrays:
-            result = np.logical_or(arrays["a"], arrays["b"]).astype(np.uint8)
+            result = np.logical_or(arrays["a"], arrays["b"])
         else:
-            result = np.logical_or(arrays["a"], arrays["scalar"]).astype(np.uint8)
+            result = np.logical_or(arrays["a"], arrays["scalar"])
     elif operation == "logical_not":
-        result = np.logical_not(arrays["a"]).astype(np.uint8)
+        result = np.logical_not(arrays["a"])
     elif operation == "logical_xor":
         if "b" in arrays:
-            result = np.logical_xor(arrays["a"], arrays["b"]).astype(np.uint8)
+            result = np.logical_xor(arrays["a"], arrays["b"])
         else:
-            result = np.logical_xor(arrays["a"], arrays["scalar"]).astype(np.uint8)
+            result = np.logical_xor(arrays["a"], arrays["scalar"])
     elif operation == "isfinite":
-        result = np.isfinite(arrays["a"]).astype(np.uint8)
+        result = np.isfinite(arrays["a"])
     elif operation == "isinf":
-        result = np.isinf(arrays["a"]).astype(np.uint8)
+        result = np.isinf(arrays["a"])
     elif operation == "isnan":
-        result = np.isnan(arrays["a"]).astype(np.uint8)
+        result = np.isnan(arrays["a"])
     elif operation == "isneginf":
-        result = np.isneginf(arrays["a"]).astype(np.uint8)
+        result = np.isneginf(arrays["a"])
     elif operation == "isposinf":
-        result = np.isposinf(arrays["a"]).astype(np.uint8)
+        result = np.isposinf(arrays["a"])
     elif operation == "isreal":
-        result = np.isreal(arrays["a"]).astype(np.uint8)
+        result = np.isreal(arrays["a"])
     elif operation == "signbit":
-        result = np.signbit(arrays["a"]).astype(np.uint8)
+        result = np.signbit(arrays["a"])
     elif operation == "copysign":
         if "b" in arrays:
             result = np.copysign(arrays["a"], arrays["b"])
         else:
             result = np.copysign(arrays["a"], arrays["scalar"])
 
-    # Random operations - return placeholder with correct shape
-    # (actual values will differ between NumPy and numpy-ts)
+    # Random operations — seeded for exact-match validation
     elif operation == "random_random":
+        np.random.seed(42)
         result = np.random.random(tuple(arrays["shape"]))
     elif operation == "random_rand":
+        np.random.seed(42)
         result = np.random.rand(*arrays["shape"])
     elif operation == "random_randn":
+        np.random.seed(42)
         result = np.random.randn(*arrays["shape"])
     elif operation == "random_randint":
-        result = np.random.randint(0, 100, tuple(arrays["shape"]))
+        np.random.seed(42)
+        dtype = arrays.get("dtype", "int64")
+        result = np.random.randint(0, 100, tuple(arrays["shape"]), dtype=dtype)
     elif operation == "random_uniform":
+        np.random.seed(42)
         result = np.random.uniform(0, 1, tuple(arrays["shape"]))
     elif operation == "random_normal":
+        np.random.seed(42)
         result = np.random.normal(0, 1, tuple(arrays["shape"]))
     elif operation == "random_standard_normal":
+        np.random.seed(42)
         result = np.random.standard_normal(tuple(arrays["shape"]))
     elif operation == "random_exponential":
+        np.random.seed(42)
         result = np.random.exponential(1, tuple(arrays["shape"]))
     elif operation == "random_poisson":
+        np.random.seed(42)
         result = np.random.poisson(5, tuple(arrays["shape"]))
     elif operation == "random_binomial":
+        np.random.seed(42)
         result = np.random.binomial(10, 0.5, tuple(arrays["shape"]))
     elif operation == "random_choice":
+        np.random.seed(42)
         result = np.random.choice(arrays["n"], 100)
     elif operation == "random_permutation":
+        np.random.seed(42)
         result = np.random.permutation(arrays["n"])
+    elif operation == "random_standard_exponential":
+        np.random.seed(42)
+        result = np.random.standard_exponential(tuple(arrays["shape"]))
+    elif operation == "random_logistic":
+        np.random.seed(42)
+        result = np.random.logistic(0, 1, tuple(arrays["shape"]))
+    elif operation == "random_lognormal":
+        np.random.seed(42)
+        result = np.random.lognormal(0, 1, tuple(arrays["shape"]))
+    elif operation == "random_gumbel":
+        np.random.seed(42)
+        result = np.random.gumbel(0, 1, tuple(arrays["shape"]))
+    elif operation == "random_pareto":
+        np.random.seed(42)
+        result = np.random.pareto(3, tuple(arrays["shape"]))
+    elif operation == "random_power":
+        np.random.seed(42)
+        result = np.random.power(3, tuple(arrays["shape"]))
+    elif operation == "random_rayleigh":
+        np.random.seed(42)
+        result = np.random.rayleigh(1, tuple(arrays["shape"]))
+    elif operation == "random_weibull":
+        np.random.seed(42)
+        result = np.random.weibull(3, tuple(arrays["shape"]))
+    elif operation == "random_triangular":
+        np.random.seed(42)
+        result = np.random.triangular(0, 0.5, 1, tuple(arrays["shape"]))
+    elif operation == "random_standard_cauchy":
+        np.random.seed(42)
+        result = np.random.standard_cauchy(tuple(arrays["shape"]))
+    elif operation == "random_standard_t":
+        np.random.seed(42)
+        result = np.random.standard_t(5, tuple(arrays["shape"]))
+    elif operation == "random_wald":
+        np.random.seed(42)
+        result = np.random.wald(1, 1, tuple(arrays["shape"]))
+    elif operation == "random_vonmises":
+        np.random.seed(42)
+        result = np.random.vonmises(0, 1, tuple(arrays["shape"]))
+    elif operation == "random_zipf":
+        np.random.seed(42)
+        result = np.random.zipf(2, tuple(arrays["shape"]))
+    elif operation == "random_gamma":
+        np.random.seed(42)
+        result = np.random.gamma(2, 1, tuple(arrays["shape"]))
+    elif operation == "random_beta":
+        np.random.seed(42)
+        result = np.random.beta(2, 5, tuple(arrays["shape"]))
+    elif operation == "random_chisquare":
+        np.random.seed(42)
+        result = np.random.chisquare(5, tuple(arrays["shape"]))
+    elif operation == "random_dirichlet":
+        np.random.seed(42)
+        result = np.random.dirichlet([1, 2, 3], arrays["shape"][0])
+    elif operation == "random_laplace":
+        np.random.seed(42)
+        result = np.random.laplace(0, 1, tuple(arrays["shape"]))
+    elif operation == "random_geometric":
+        np.random.seed(42)
+        result = np.random.geometric(0.5, tuple(arrays["shape"]))
+
+    # Generator (PCG64) random
+    elif operation == "gen_random":
+        rng = np.random.default_rng(42)
+        result = rng.random(tuple(arrays["shape"]))
+    elif operation == "gen_uniform":
+        rng = np.random.default_rng(42)
+        result = rng.uniform(0.0, 1.0, tuple(arrays["shape"]))
+    elif operation == "gen_standard_normal":
+        rng = np.random.default_rng(42)
+        result = rng.standard_normal(tuple(arrays["shape"]))
+    elif operation == "gen_normal":
+        rng = np.random.default_rng(42)
+        result = rng.normal(0.0, 1.0, tuple(arrays["shape"]))
+    elif operation == "gen_exponential":
+        rng = np.random.default_rng(42)
+        result = rng.exponential(1.0, tuple(arrays["shape"]))
+    elif operation == "gen_integers":
+        rng = np.random.default_rng(42)
+        result = rng.integers(0, 100, tuple(arrays["shape"]))
+    elif operation == "gen_permutation":
+        rng = np.random.default_rng(42)
+        result = rng.permutation(arrays["n"])
 
     # Complex operations
     elif operation == "complex_zeros":
@@ -785,16 +909,29 @@ def run_operation(spec):
             return [_complex_to_pairs(v) for v in val]
         return val
 
+    def _int64_to_bigint(val):
+        """Recursively convert int64/uint64 values to __bigint__ string sentinels."""
+        if isinstance(val, list):
+            return [_int64_to_bigint(v) for v in val]
+        return f"__bigint__{val}"
+
     # Convert result to JSON-serializable format
     if isinstance(result, list) and len(result) > 0 and isinstance(result[0], np.ndarray):
         # Handle list of arrays (e.g., from unstack)
         return [{"shape": list(arr.shape), "data": arr.tolist()} for arr in result]
     elif isinstance(result, np.ndarray):
+        dtype_str = str(result.dtype)
         # Handle complex arrays by converting to [re, im] pairs
         if np.iscomplexobj(result):
-            return {"shape": list(result.shape), "data": _complex_to_pairs(result.tolist())}
-        return {"shape": list(result.shape), "data": result.tolist()}
+            return {"shape": list(result.shape), "dtype": dtype_str, "data": _complex_to_pairs(result.tolist())}
+        # Serialize int64/uint64 as __bigint__ strings to preserve full 64-bit precision
+        # (JSON numbers are float64, which loses precision for values > 2^53)
+        if result.dtype in (np.dtype('int64'), np.dtype('uint64')):
+            return {"shape": list(result.shape), "dtype": dtype_str, "data": _int64_to_bigint(result.tolist())}
+        return {"shape": list(result.shape), "dtype": dtype_str, "data": result.tolist()}
     elif isinstance(result, (np.integer, np.floating)):
+        if isinstance(result, (np.int64, np.uint64)):
+            return f"__bigint__{int(result)}"
         return float(result)
     elif isinstance(result, np.bool_):
         return bool(result)

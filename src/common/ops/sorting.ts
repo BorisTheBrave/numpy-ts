@@ -6,9 +6,17 @@
  */
 
 import { ArrayStorage } from '../storage';
-import { isBigIntDType, isComplexDType, type DType } from '../dtype';
+import { isBigIntDType, isComplexDType, hasFloat16, type DType } from '../dtype';
 import { Complex } from '../complex';
 import { computeStrides, precomputeAxisOffsets } from '../internal/indexing';
+import { wasmReduceCountNz } from '../wasm/reduce_count_nz';
+import { wasmSort, wasmSortSlices } from '../wasm/sort';
+import { wasmArgsort, wasmArgsortSlices } from '../wasm/argsort';
+import { wasmPartition, wasmPartitionSlices } from '../wasm/partition';
+import { wasmArgpartition, wasmArgpartitionSlices } from '../wasm/argpartition';
+import { wasmSearchsorted } from '../wasm/searchsorted';
+import { wasmLexsort } from '../wasm/lexsort';
+import { wasmExtract, wasmWhere } from '../wasm/gather';
 
 /**
  * Check if a value at index i is non-zero (truthy)
@@ -101,6 +109,27 @@ export function sort(storage: ArrayStorage, axis: number = -1): ArrayStorage {
     outerSize
   );
 
+  // WASM fast path: 1D contiguous sort
+  if (ndim === 1 && result.isCContiguous) {
+    const wasmResult = wasmSort(result);
+    if (wasmResult) return wasmResult;
+  }
+
+  // WASM fast path: multi-dim sort along contiguous axis (stride=1)
+  if (outAxisStride === 1) {
+    if (
+      wasmSortSlices(
+        resultData as import('../dtype').TypedArray,
+        outBaseOffsets,
+        axisSize,
+        outerSize,
+        dtype
+      )
+    ) {
+      return result;
+    }
+  }
+
   // Sort along axis
   if (isComplexDType(dtype)) {
     // Complex sort using lexicographic ordering
@@ -154,6 +183,34 @@ export function sort(storage: ArrayStorage, axis: number = -1): ArrayStorage {
         outIdx += outAxisStride;
       }
     }
+  } else if (dtype === 'float16' && hasFloat16 && storage.isCContiguous && result.isCContiguous) {
+    // Float16Array optimization: bulk-convert to Float32Array for faster per-element access
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      // Bulk-read slice via Float32Array conversion
+      const base = baseOffsets[outerIdx]!;
+      const f32Slice =
+        axisStride === 1
+          ? new Float32Array((data as Float16Array).subarray(base, base + axisSize))
+          : Float32Array.from({ length: axisSize }, (_, i) => Number(data[base + i * axisStride]!));
+
+      // Sort (NaN values go to end)
+      f32Slice.sort((a, b) => {
+        if (isNaN(a) && isNaN(b)) return 0;
+        if (isNaN(a)) return 1;
+        if (isNaN(b)) return -1;
+        return a - b;
+      });
+
+      // Bulk-write sorted values back
+      const outBase = outBaseOffsets[outerIdx]!;
+      if (outAxisStride === 1) {
+        (resultData as Float16Array).subarray(outBase, outBase + axisSize).set(f32Slice);
+      } else {
+        for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+          resultData[outBase + axisIdx * outAxisStride] = f32Slice[axisIdx]!;
+        }
+      }
+    }
   } else {
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
       // Collect values along axis
@@ -200,7 +257,7 @@ export function argsort(storage: ArrayStorage, axis: number = -1): ArrayStorage 
 
   // Handle 0-d arrays
   if (ndim === 0) {
-    return ArrayStorage.zeros([0], 'int32');
+    return ArrayStorage.zeros([0], 'float64');
   }
 
   // Normalize axis
@@ -213,8 +270,8 @@ export function argsort(storage: ArrayStorage, axis: number = -1): ArrayStorage 
   }
 
   // Create output storage with int32 dtype
-  const result = ArrayStorage.zeros(Array.from(shape), 'int32');
-  const resultData = result.data as Int32Array;
+  const result = ArrayStorage.zeros(Array.from(shape), 'float64');
+  const resultData = result.data as Float64Array;
 
   const axisSize = shape[normalizedAxis]!;
 
@@ -239,6 +296,29 @@ export function argsort(storage: ArrayStorage, axis: number = -1): ArrayStorage 
     normalizedAxis,
     outerSize
   );
+
+  // WASM fast path: 1D contiguous argsort
+  if (ndim === 1 && storage.isCContiguous) {
+    const wasmResult = wasmArgsort(storage);
+    if (wasmResult) return wasmResult;
+  }
+
+  // WASM fast path: multi-dim argsort along contiguous axis (stride=1)
+  if (outAxisStride === 1 && axisStride === 1) {
+    if (
+      wasmArgsortSlices(
+        data as import('../dtype').TypedArray,
+        resultData as Float64Array,
+        baseOffsets,
+        outBaseOffsets,
+        axisSize,
+        outerSize,
+        dtype
+      )
+    ) {
+      return result;
+    }
+  }
 
   // Get argsort along axis
   if (isComplexDType(dtype)) {
@@ -290,6 +370,34 @@ export function argsort(storage: ArrayStorage, axis: number = -1): ArrayStorage 
         outIdx += outAxisStride;
       }
     }
+  } else if (dtype === 'float16' && hasFloat16 && storage.isCContiguous) {
+    // Float16Array optimization: bulk-convert to Float32Array for faster per-element access
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      const base = baseOffsets[outerIdx]!;
+      // Bulk-read slice via Float32Array conversion
+      const f32Slice =
+        axisStride === 1
+          ? new Float32Array((data as Float16Array).subarray(base, base + axisSize))
+          : Float32Array.from({ length: axisSize }, (_, i) => Number(data[base + i * axisStride]!));
+
+      // Create index array and sort by value (NaN values go to end)
+      const indices = Array.from({ length: axisSize }, (_, i) => i);
+      indices.sort((a, b) => {
+        const va = f32Slice[a]!;
+        const vb = f32Slice[b]!;
+        if (isNaN(va) && isNaN(vb)) return 0;
+        if (isNaN(va)) return 1;
+        if (isNaN(vb)) return -1;
+        return va - vb;
+      });
+
+      // Write sorted indices back (result is contiguous)
+      let outIdx = outBaseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        resultData[outIdx] = indices[axisIdx]!;
+        outIdx += outAxisStride;
+      }
+    }
   } else {
     for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
       // Collect values along axis with their indices
@@ -327,7 +435,7 @@ export function argsort(storage: ArrayStorage, axis: number = -1): ArrayStorage 
  */
 export function lexsort(keys: ArrayStorage[]): ArrayStorage {
   if (keys.length === 0) {
-    return ArrayStorage.zeros([0], 'int32');
+    return ArrayStorage.zeros([0], 'float64');
   }
 
   // All keys must be 1D with the same length
@@ -342,6 +450,10 @@ export function lexsort(keys: ArrayStorage[]): ArrayStorage {
       throw new Error('all keys must have the same length');
     }
   }
+
+  // WASM fast path: all keys same dtype and contiguous
+  const wasmResult = wasmLexsort(keys);
+  if (wasmResult) return wasmResult;
 
   // Create indices array
   const indices: number[] = [];
@@ -406,8 +518,8 @@ export function lexsort(keys: ArrayStorage[]): ArrayStorage {
   });
 
   // Create result
-  const result = ArrayStorage.zeros([n], 'int32');
-  const resultData = result.data as Int32Array;
+  const result = ArrayStorage.zeros([n], 'float64');
+  const resultData = result.data as Float64Array;
   for (let i = 0; i < n; i++) {
     resultData[i] = indices[i]!;
   }
@@ -463,6 +575,51 @@ function quickselectNumbers(arr: number[], kth: number): void {
     } else {
       right = i - 1;
     }
+  }
+}
+
+/**
+ * Quickselect algorithm helper for complex arrays
+ * Partitions parallel re/im arrays so element at kth position is in sorted position
+ * Uses lexicographic comparison (real first, then imaginary)
+ * TODO: move to WASM
+ */
+function quickselectComplex(re: number[], im: number[], kth: number): void {
+  let left = 0;
+  let right = re.length - 1;
+
+  while (left < right) {
+    const mid = Math.floor((left + right) / 2);
+    // Median-of-three pivot selection using complexCompare
+    const cmpLM = complexCompare(re[left]!, im[left]!, re[mid]!, im[mid]!);
+    const cmpLR = complexCompare(re[left]!, im[left]!, re[right]!, im[right]!);
+    const cmpMR = complexCompare(re[mid]!, im[mid]!, re[right]!, im[right]!);
+
+    let pivotIdx: number;
+    if ((cmpLM <= 0 && cmpMR <= 0) || (cmpMR >= 0 && cmpLM >= 0)) pivotIdx = mid;
+    else if ((cmpLM >= 0 && cmpLR <= 0) || (cmpLR >= 0 && cmpLM <= 0)) pivotIdx = left;
+    else pivotIdx = right;
+
+    const pivotRe = re[pivotIdx]!;
+    const pivotIm = im[pivotIdx]!;
+    // Move pivot to end
+    [re[pivotIdx], re[right]] = [re[right]!, re[pivotIdx]!];
+    [im[pivotIdx], im[right]] = [im[right]!, im[pivotIdx]!];
+
+    let i = left;
+    for (let j = left; j < right; j++) {
+      if (complexCompare(re[j]!, im[j]!, pivotRe, pivotIm) <= 0) {
+        [re[i], re[j]] = [re[j]!, re[i]!];
+        [im[i], im[j]] = [im[j]!, im[i]!];
+        i++;
+      }
+    }
+    [re[i], re[right]] = [re[right]!, re[i]!];
+    [im[i], im[right]] = [im[right]!, im[i]!];
+
+    if (i === kth) return;
+    else if (i < kth) left = i + 1;
+    else right = i - 1;
   }
 }
 
@@ -648,6 +805,13 @@ export function partition(storage: ArrayStorage, kth: number, axis: number = -1)
     throw new Error(`kth(=${kth}) out of bounds (${axisSize})`);
   }
 
+  // WASM fast path: 1D contiguous partition
+  if (ndim === 1 && storage.isCContiguous && !isComplexDType(dtype)) {
+    const copy = storage.copy();
+    const wasmResult = wasmPartition(copy, normalizedKth);
+    if (wasmResult) return wasmResult;
+  }
+
   // Create output storage
   const result = storage.copy();
   const resultData = result.data;
@@ -665,6 +829,22 @@ export function partition(storage: ArrayStorage, kth: number, axis: number = -1)
     normalizedAxis,
     outerSize
   );
+
+  // WASM fast path: multi-dim partition along contiguous axis (stride=1)
+  if (outAxisStride === 1 && !isComplexDType(dtype)) {
+    if (
+      wasmPartitionSlices(
+        resultData as import('../dtype').TypedArray,
+        outBaseOffsets,
+        axisSize,
+        outerSize,
+        normalizedKth,
+        dtype
+      )
+    ) {
+      return result;
+    }
+  }
 
   // Partition along axis using quickselect
   if (isBigIntDType(dtype)) {
@@ -686,6 +866,30 @@ export function partition(storage: ArrayStorage, kth: number, axis: number = -1)
       outIdx = outBaseOffsets[outerIdx]!;
       for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
         resultTyped[outIdx] = values[axisIdx]!;
+        outIdx += outAxisStride;
+      }
+    }
+  } else if (isComplexDType(dtype)) {
+    const typedData = resultData as Float64Array | Float32Array;
+    for (let outerIdx = 0; outerIdx < outerSize; outerIdx++) {
+      // Collect complex values along axis as [re, im] pairs
+      const reArr = new Array<number>(axisSize);
+      const imArr = new Array<number>(axisSize);
+      let outIdx = outBaseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        reArr[axisIdx] = typedData[outIdx * 2]!;
+        imArr[axisIdx] = typedData[outIdx * 2 + 1]!;
+        outIdx += outAxisStride;
+      }
+
+      // Partition using quickselect with complex comparison
+      quickselectComplex(reArr, imArr, normalizedKth);
+
+      // Write partitioned values back
+      outIdx = outBaseOffsets[outerIdx]!;
+      for (let axisIdx = 0; axisIdx < axisSize; axisIdx++) {
+        typedData[outIdx * 2] = reArr[axisIdx]!;
+        typedData[outIdx * 2 + 1] = imArr[axisIdx]!;
         outIdx += outAxisStride;
       }
     }
@@ -731,7 +935,7 @@ export function argpartition(storage: ArrayStorage, kth: number, axis: number = 
 
   // Handle 0-d arrays
   if (ndim === 0) {
-    return ArrayStorage.zeros([0], 'int32');
+    return ArrayStorage.zeros([0], 'float64');
   }
 
   // Normalize axis
@@ -754,9 +958,15 @@ export function argpartition(storage: ArrayStorage, kth: number, axis: number = 
     throw new Error(`kth(=${kth}) out of bounds (${axisSize})`);
   }
 
+  // WASM fast path: 1D contiguous argpartition
+  if (ndim === 1 && storage.isCContiguous && !isComplexDType(dtype)) {
+    const wasmResult = wasmArgpartition(storage, normalizedKth);
+    if (wasmResult) return wasmResult;
+  }
+
   // Create output storage with int32 dtype
-  const result = ArrayStorage.zeros(Array.from(shape), 'int32');
-  const resultData = result.data as Int32Array;
+  const result = ArrayStorage.zeros(Array.from(shape), 'float64');
+  const resultData = result.data as Float64Array;
 
   // Compute outer iteration
   const outputShape = Array.from(shape).filter((_, i) => i !== normalizedAxis);
@@ -779,6 +989,24 @@ export function argpartition(storage: ArrayStorage, kth: number, axis: number = 
     normalizedAxis,
     outerSize
   );
+
+  // WASM fast path: multi-dim argpartition along contiguous axis (stride=1)
+  if (outAxisStride === 1 && axisStride === 1 && !isComplexDType(dtype)) {
+    if (
+      wasmArgpartitionSlices(
+        data as import('../dtype').TypedArray,
+        resultData as Float64Array,
+        baseOffsets,
+        outBaseOffsets,
+        axisSize,
+        outerSize,
+        normalizedKth,
+        dtype
+      )
+    ) {
+      return result;
+    }
+  }
 
   // Get argpartition along axis
   if (isBigIntDType(dtype)) {
@@ -858,9 +1086,9 @@ export function sort_complex(storage: ArrayStorage): ArrayStorage {
     // Sort using lexicographic comparison
     values.sort((a, b) => complexCompare(a.re, a.im, b.re, b.im));
 
-    // Create result (1D sorted array with complex128 dtype)
-    const result = ArrayStorage.zeros([size], 'complex128');
-    const resultData = result.data as Float64Array;
+    // Create result preserving complex dtype
+    const result = ArrayStorage.zeros([size], dtype);
+    const resultData = result.data as Float64Array | Float32Array;
     for (let i = 0; i < size; i++) {
       resultData[i * 2] = values[i]!.re;
       resultData[i * 2 + 1] = values[i]!.im;
@@ -888,9 +1116,11 @@ export function sort_complex(storage: ArrayStorage): ArrayStorage {
       return a - b;
     });
 
-    // Create result as complex128 (NumPy always returns complex)
-    const result = ArrayStorage.zeros([size], 'complex128');
-    const resultData = result.data as Float64Array;
+    // NumPy sort_complex: small ints (≤16-bit) → complex64, everything else → complex128
+    const smallInts = new Set(['int8', 'uint8', 'int16', 'uint16']);
+    const cDtype = smallInts.has(dtype) ? ('complex64' as const) : ('complex128' as const);
+    const result = ArrayStorage.zeros([size], cDtype);
+    const resultData = result.data as Float64Array | Float32Array;
     for (let i = 0; i < size; i++) {
       resultData[i * 2] = values[i]!;
       resultData[i * 2 + 1] = 0;
@@ -932,7 +1162,33 @@ export function nonzero(storage: ArrayStorage): ArrayStorage[] {
     stride *= shape[i]!;
   }
 
-  // Find non-zero elements
+  // Fast path: contiguous non-complex — single pass with max-size buffers, then trim
+  if (contiguous && !isComplex && ndim >= 1) {
+    const bufs: Float64Array[] = [];
+    for (let dim = 0; dim < ndim; dim++) bufs.push(new Float64Array(size));
+
+    let idx = 0;
+    for (let i = 0; i < size; i++) {
+      if (data[off + i]) {
+        let remaining = i;
+        for (let dim = 0; dim < ndim; dim++) {
+          bufs[dim]![idx] = (remaining / logicalStrides[dim]!) | 0;
+          remaining -= bufs[dim]![idx]! * logicalStrides[dim]!;
+        }
+        idx++;
+      }
+    }
+
+    const resultArrays: ArrayStorage[] = [];
+    for (let dim = 0; dim < ndim; dim++) {
+      const arr = ArrayStorage.zeros([idx], 'float64');
+      (arr.data as Float64Array).set(bufs[dim]!.subarray(0, idx));
+      resultArrays.push(arr);
+    }
+    return resultArrays;
+  }
+
+  // General path
   if (contiguous) {
     for (let i = 0; i < size; i++) {
       if (isNonZero(data, off + i, isComplex)) {
@@ -967,8 +1223,8 @@ export function nonzero(storage: ArrayStorage): ArrayStorage[] {
   const result: ArrayStorage[] = [];
 
   for (let dim = 0; dim < ndim; dim++) {
-    const arr = ArrayStorage.zeros([numNonzero], 'int32');
-    const arrData = arr.data as Int32Array;
+    const arr = ArrayStorage.zeros([numNonzero], 'float64');
+    const arrData = arr.data as Float64Array;
     for (let i = 0; i < numNonzero; i++) {
       arrData[i] = nonzeroIndices[dim]![i]!;
     }
@@ -993,11 +1249,9 @@ export function argwhere(storage: ArrayStorage): ArrayStorage {
   const contiguous = storage.isCContiguous;
   const data = storage.data;
   const off = storage.offset;
+  const outNdim = ndim === 0 ? 1 : ndim;
 
-  // Find all non-zero indices
-  const nonzeroIndices: number[][] = [];
-
-  // Calculate strides for logical index conversion
+  // Calculate strides for linear → multi-index conversion
   const logicalStrides: number[] = [];
   let stride = 1;
   for (let i = ndim - 1; i >= 0; i--) {
@@ -1005,18 +1259,40 @@ export function argwhere(storage: ArrayStorage): ArrayStorage {
     stride *= shape[i]!;
   }
 
-  // Find non-zero elements
+  // Pass 1: count non-zero elements (no allocations)
+  let numNonzero = 0;
+  if (contiguous) {
+    for (let i = 0; i < size; i++) {
+      if (isNonZero(data, off + i, isComplex)) numNonzero++;
+    }
+  } else {
+    for (let i = 0; i < size; i++) {
+      const val = storage.iget(i);
+      const nz = isComplex
+        ? (val as { re: number; im: number }).re !== 0 ||
+          (val as { re: number; im: number }).im !== 0
+        : Boolean(val);
+      if (nz) numNonzero++;
+    }
+  }
+
+  // Allocate result: shape (numNonzero, ndim)
+  const result = ArrayStorage.zeros([numNonzero, outNdim], 'float64');
+  const resultData = result.data as Float64Array;
+
+  // Pass 2: fill result directly — no intermediate arrays
+  let row = 0;
   if (contiguous) {
     for (let i = 0; i < size; i++) {
       if (isNonZero(data, off + i, isComplex)) {
-        const indices: number[] = [];
         let remaining = i;
+        const base = row * outNdim;
         for (let dim = 0; dim < ndim; dim++) {
-          const idx = Math.floor(remaining / logicalStrides[dim]!);
-          remaining = remaining % logicalStrides[dim]!;
-          indices.push(idx);
+          const s = logicalStrides[dim]!;
+          resultData[base + dim] = (remaining / s) | 0;
+          remaining = remaining % s;
         }
-        nonzeroIndices.push(indices);
+        row++;
       }
     }
   } else {
@@ -1027,29 +1303,15 @@ export function argwhere(storage: ArrayStorage): ArrayStorage {
           (val as { re: number; im: number }).im !== 0
         : Boolean(val);
       if (nz) {
-        const indices: number[] = [];
         let remaining = i;
+        const base = row * outNdim;
         for (let dim = 0; dim < ndim; dim++) {
-          const idx = Math.floor(remaining / logicalStrides[dim]!);
-          remaining = remaining % logicalStrides[dim]!;
-          indices.push(idx);
+          const s = logicalStrides[dim]!;
+          resultData[base + dim] = (remaining / s) | 0;
+          remaining = remaining % s;
         }
-        nonzeroIndices.push(indices);
+        row++;
       }
-    }
-  }
-
-  // Create result array: shape is (numNonzero, ndim)
-  const numNonzero = nonzeroIndices.length;
-  const resultShape = ndim === 0 ? [numNonzero, 1] : [numNonzero, ndim];
-  const result = ArrayStorage.zeros(resultShape, 'int32');
-  const resultData = result.data as Int32Array;
-
-  // Fill result array
-  for (let i = 0; i < numNonzero; i++) {
-    const indices = nonzeroIndices[i]!;
-    for (let dim = 0; dim < (ndim === 0 ? 1 : ndim); dim++) {
-      resultData[i * (ndim === 0 ? 1 : ndim) + dim] = indices[dim] ?? 0;
     }
   }
 
@@ -1068,7 +1330,19 @@ export function flatnonzero(storage: ArrayStorage): ArrayStorage {
   const data = storage.data;
   const off = storage.offset;
 
-  // Find all non-zero indices
+  // Fast path: contiguous non-complex — single pass, avoid isNonZero and Array.push
+  if (contiguous && !isComplex) {
+    const buf = new Float64Array(size);
+    let idx = 0;
+    for (let i = 0; i < size; i++) {
+      if (data[off + i]) buf[idx++] = i;
+    }
+    const result = ArrayStorage.zeros([idx], 'float64');
+    (result.data as Float64Array).set(buf.subarray(0, idx));
+    return result;
+  }
+
+  // General path
   const indices: number[] = [];
   if (contiguous) {
     for (let i = 0; i < size; i++) {
@@ -1090,8 +1364,8 @@ export function flatnonzero(storage: ArrayStorage): ArrayStorage {
   }
 
   // Create result
-  const result = ArrayStorage.zeros([indices.length], 'int32');
-  const resultData = result.data as Int32Array;
+  const result = ArrayStorage.zeros([indices.length], 'float64');
+  const resultData = result.data as Float64Array;
   for (let i = 0; i < indices.length; i++) {
     resultData[i] = indices[i]!;
   }
@@ -1119,6 +1393,19 @@ export function where(
   // Both x and y must be provided
   if (x === undefined || y === undefined) {
     throw new Error('either both or neither of x and y should be given');
+  }
+
+  // WASM fast path: same shape, contiguous, non-complex, non-broadcast
+  if (
+    condition.size === x.size &&
+    x.size === y.size &&
+    x.dtype === y.dtype &&
+    condition.shape.length === x.shape.length &&
+    condition.shape.every((d, i) => d === x.shape[i]) &&
+    x.shape.every((d, i) => d === y!.shape[i])
+  ) {
+    const wasmResult = wasmWhere(condition, x, y);
+    if (wasmResult) return wasmResult;
   }
 
   const condShape = condition.shape;
@@ -1225,14 +1512,26 @@ export function where(
       const resultTyped = resultData as Float64Array | Float32Array;
       const xTyped = xData as Float64Array | Float32Array;
       const yTyped = yData as Float64Array | Float32Array;
-      for (let i = 0; i < totalSize; i++) {
-        const condNz = isNonZero(condData, condOff + i, isCondComplex);
-        if (condNz) {
-          resultTyped[i * 2] = xTyped[(xOff + i) * 2]!;
-          resultTyped[i * 2 + 1] = xTyped[(xOff + i) * 2 + 1]!;
-        } else {
-          resultTyped[i * 2] = yTyped[(yOff + i) * 2]!;
-          resultTyped[i * 2 + 1] = yTyped[(yOff + i) * 2 + 1]!;
+      if (isCondComplex) {
+        for (let i = 0; i < totalSize; i++) {
+          const condNz = isNonZero(condData, condOff + i, true);
+          if (condNz) {
+            resultTyped[i * 2] = xTyped[(xOff + i) * 2]!;
+            resultTyped[i * 2 + 1] = xTyped[(xOff + i) * 2 + 1]!;
+          } else {
+            resultTyped[i * 2] = yTyped[(yOff + i) * 2]!;
+            resultTyped[i * 2 + 1] = yTyped[(yOff + i) * 2 + 1]!;
+          }
+        }
+      } else {
+        for (let i = 0; i < totalSize; i++) {
+          if (condData[condOff + i]) {
+            resultTyped[i * 2] = xTyped[(xOff + i) * 2]!;
+            resultTyped[i * 2 + 1] = xTyped[(xOff + i) * 2 + 1]!;
+          } else {
+            resultTyped[i * 2] = yTyped[(yOff + i) * 2]!;
+            resultTyped[i * 2 + 1] = yTyped[(yOff + i) * 2 + 1]!;
+          }
         }
       }
     } else if (isBigIntDType(resultDtype)) {
@@ -1240,8 +1539,7 @@ export function where(
       const xTyped = xData as BigInt64Array | BigUint64Array;
       const yTyped = yData as BigInt64Array | BigUint64Array;
       for (let i = 0; i < totalSize; i++) {
-        const condNz = isNonZero(condData, condOff + i, isCondComplex);
-        if (condNz) {
+        if (condData[condOff + i]) {
           resultTyped[i] = xTyped[xOff + i]!;
         } else {
           resultTyped[i] = yTyped[yOff + i]!;
@@ -1249,8 +1547,7 @@ export function where(
       }
     } else {
       for (let i = 0; i < totalSize; i++) {
-        const condNz = isNonZero(condData, condOff + i, isCondComplex);
-        if (condNz) {
+        if (condData[condOff + i]) {
           resultData[i] = xData[xOff + i] as number;
         } else {
           resultData[i] = yData[yOff + i] as number;
@@ -1359,9 +1656,15 @@ export function searchsorted(
   const valuesData = values.data;
   const valuesOff = values.offset;
 
+  // WASM fast path
+  if (!isComplex) {
+    const wasmResult = wasmSearchsorted(storage, values, side);
+    if (wasmResult) return wasmResult;
+  }
+
   // Create result array
-  const result = ArrayStorage.zeros([numValues], 'int32');
-  const resultData = result.data as Int32Array;
+  const result = ArrayStorage.zeros([numValues], 'float64');
+  const resultData = result.data as Float64Array;
 
   if (isComplex) {
     if (storageContiguous && valuesContiguous) {
@@ -1507,6 +1810,10 @@ export function searchsorted(
  * @returns 1D array of elements where condition is true
  */
 export function extract(condition: ArrayStorage, storage: ArrayStorage): ArrayStorage {
+  // WASM fast path
+  const wasmResult = wasmExtract(condition, storage);
+  if (wasmResult) return wasmResult;
+
   const dtype = storage.dtype;
   const isCondComplex = isComplexDType(condition.dtype);
   const isDataComplex = isComplexDType(dtype);
@@ -1632,6 +1939,10 @@ export function count_nonzero(storage: ArrayStorage, axis?: number): ArrayStorag
   const contiguous = storage.isCContiguous;
 
   if (axis === undefined) {
+    // WASM fast path for full-array count_nonzero
+    const wasmResult = wasmReduceCountNz(storage);
+    if (wasmResult !== null) return wasmResult;
+
     // Count all non-zero elements
     let count = 0;
     if (contiguous) {
@@ -1670,8 +1981,8 @@ export function count_nonzero(storage: ArrayStorage, axis?: number): ArrayStorag
   }
 
   // Create result storage
-  const result = ArrayStorage.zeros(outputShape, 'int32');
-  const resultData = result.data as Int32Array;
+  const result = ArrayStorage.zeros(outputShape, 'float64');
+  const resultData = result.data as Float64Array;
 
   const axisSize = shape[normalizedAxis]!;
   const outerSize = outputShape.reduce((a, b) => a * b, 1);

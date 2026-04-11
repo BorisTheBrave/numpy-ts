@@ -6,31 +6,36 @@
  * Returns null if WASM can't handle this case.
  */
 
+import * as floatBase from './bins/vecdot_float.wasm';
+import * as floatRelaxed from './bins/vecdot_float-relaxed.wasm';
+import { vecdot_i64, vecdot_i32, vecdot_i16, vecdot_i8 } from './bins/vecdot_int.wasm';
+import { useRelaxedKernels } from './detect';
 import {
-  vecdot_f64,
-  vecdot_f32,
-  vecdot_c128,
-  vecdot_c64,
-  vecdot_i64,
-  vecdot_i32,
-  vecdot_i16,
-  vecdot_i8,
-} from './bins/vecdot.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+  wasmMalloc,
+  resetScratchAllocator,
+  resolveInputPtr,
+  f16InputToScratchF32,
+  f32OutputToF16Region,
+} from './runtime';
 import { ArrayStorage } from '../storage';
-import { promoteDTypes, type DType, type TypedArray } from '../dtype';
+import { effectiveDType, promoteDTypes, type DType, type TypedArray } from '../dtype';
 
 import { wasmConfig } from './config';
+
+let _float: typeof floatBase | null = null;
+function float(): typeof floatBase {
+  return (_float ??= useRelaxedKernels() ? floatRelaxed : floatBase);
+}
 
 const BASE_THRESHOLD = 256; // Minimum B*K for WASM
 
 type WasmVecdotFn = (a: number, b: number, out: number, B: number, K: number) => void;
 
 const wasmKernels: Partial<Record<DType, WasmVecdotFn>> = {
-  float64: vecdot_f64,
-  float32: vecdot_f32,
-  complex128: vecdot_c128,
-  complex64: vecdot_c64,
+  float64: (...a) => float().vecdot_f64(...a),
+  float32: (...a) => float().vecdot_f32(...a),
+  complex128: (...a) => float().vecdot_c128(...a),
+  complex64: (...a) => float().vecdot_c64(...a),
   int64: vecdot_i64,
   uint64: vecdot_i64,
   int32: vecdot_i32,
@@ -39,6 +44,7 @@ const wasmKernels: Partial<Record<DType, WasmVecdotFn>> = {
   uint16: vecdot_i16,
   int8: vecdot_i8,
   uint8: vecdot_i8,
+  float16: (...a) => float().vecdot_f32(...a),
 };
 
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
@@ -55,6 +61,7 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   uint16: Uint16Array,
   int8: Int8Array,
   uint8: Uint8Array,
+  float16: Float32Array,
 };
 
 const complexFactor: Partial<Record<DType, number>> = {
@@ -77,40 +84,63 @@ export function wasmVecdot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | nul
   if (B !== b.shape[0]! || K !== b.shape[1]!) return null;
   if (B * K < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const resultDtype = promoteDTypes(a.dtype, b.dtype);
+  const resultDtype = effectiveDType(promoteDTypes(a.dtype, b.dtype));
   const kernel = wasmKernels[resultDtype];
   const Ctor = ctorMap[resultDtype];
   if (!kernel || !Ctor) return null;
 
   const factor = complexFactor[resultDtype] ?? 1;
   const bytesPerElement = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = B * K * factor * bytesPerElement;
-  const bBytes = B * K * factor * bytesPerElement;
-  const outBytes = B * factor * bytesPerElement;
+  const totalElements = B * factor;
+  const outBytes = totalElements * bytesPerElement;
+  const isF16 = resultDtype === 'float16';
 
-  ensureMemory(aBytes + bBytes + outBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const aData = a.data.subarray(
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
+
+  if (isF16) {
+    const aPtr = f16InputToScratchF32(a, B * K);
+    const bPtr = f16InputToScratchF32(b, B * K);
+    kernel(aPtr, bPtr, outRegion.ptr, B, K);
+    const f16Region = f32OutputToF16Region(outRegion, totalElements);
+    outRegion.release();
+    if (!f16Region) return null;
+    return ArrayStorage.fromWasmRegion(
+      [B],
+      resultDtype,
+      f16Region,
+      totalElements,
+      Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    );
+  }
+
+  const aPtr = resolveInputPtr(
+    a.data,
+    a.isWasmBacked,
+    a.wasmPtr,
     a.offset * factor,
-    a.offset * factor + B * K * factor
-  ) as TypedArray;
-  const bData = b.data.subarray(
+    B * K * factor,
+    bytesPerElement
+  );
+  const bPtr = resolveInputPtr(
+    b.data,
+    b.isWasmBacked,
+    b.wasmPtr,
     b.offset * factor,
-    b.offset * factor + B * K * factor
-  ) as TypedArray;
-
-  const aPtr = copyIn(aData);
-  const bPtr = copyIn(bData);
-  const outPtr = alloc(outBytes);
-
-  kernel(aPtr, bPtr, outPtr, B, K);
-
-  const outData = copyOut(
-    outPtr,
-    B * factor,
-    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+    B * K * factor,
+    bytesPerElement
   );
 
-  return ArrayStorage.fromData(outData, [B], resultDtype);
+  kernel(aPtr, bPtr, outRegion.ptr, B, K);
+
+  return ArrayStorage.fromWasmRegion(
+    [B],
+    resultDtype,
+    outRegion,
+    totalElements,
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+  );
 }

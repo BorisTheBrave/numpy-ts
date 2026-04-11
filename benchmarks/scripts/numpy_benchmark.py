@@ -9,6 +9,7 @@ Improved benchmarking approach:
 - Uses multiple samples for statistical robustness
 """
 
+import gc
 import json
 import sys
 import time
@@ -45,6 +46,9 @@ def setup_arrays(setup: Dict[str, Any], operation: str = None) -> Dict[str, np.n
                 arrays[key] = shape[0]
             else:
                 arrays[key] = tuple(shape)
+            # Store dtype for operations that need it (e.g., randint)
+            if key == "shape" and dtype != "float64":
+                arrays["dtype"] = dtype
             continue
 
         # Handle indices array
@@ -68,6 +72,18 @@ def setup_arrays(setup: Dict[str, Any], operation: str = None) -> Dict[str, np.n
             arrays[key] = np.random.randn(*shape).astype(dtype)
         elif fill_type == "arange":
             arrays[key] = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+        elif fill_type == "shuffled":
+            # Deterministic Fisher-Yates shuffle of arange using LCG (seed=42)
+            # Use arange with target dtype first (wraps for narrow types), then shuffle
+            size = int(np.prod(shape))
+            wrapped = np.arange(size, dtype=dtype)
+            vals = wrapped.tolist()
+            seed = 42
+            for i in range(size - 1, 0, -1):
+                seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+                j = seed % (i + 1)
+                vals[i], vals[j] = vals[j], vals[i]
+            arrays[key] = np.array(vals, dtype=dtype).reshape(shape)
         elif fill_type == "invertible":
             # Create an invertible matrix: arange + n*I (diagonally dominant)
             n = shape[0]
@@ -98,6 +114,12 @@ def setup_arrays(setup: Dict[str, Any], operation: str = None) -> Dict[str, np.n
         buffer = io.BytesIO()
         np.savez(buffer, **npz_arrays)
         arrays["_npzBytes"] = buffer.getvalue()
+
+    if operation == "linalg_cholesky" and "a" in arrays:
+        a = arrays["a"]
+        n = a.shape[0]
+        ata = a.T @ a
+        arrays["_posdef"] = ata + np.eye(n, dtype=a.dtype) * np.trace(ata)
 
     return arrays
 
@@ -202,6 +224,12 @@ def execute_operation(operation: str, arrays: Dict[str, np.ndarray]) -> Any:
         return np.cos(arrays["a"])
     elif operation == "tan":
         return np.tan(arrays["a"])
+    elif operation == "arcsin":
+        return np.arcsin(arrays["a"])
+    elif operation == "arccos":
+        return np.arccos(arrays["a"])
+    elif operation == "arctan":
+        return np.arctan(arrays["a"])
     elif operation == "arctan2":
         return np.arctan2(arrays["a"], arrays["b"])
     elif operation == "hypot":
@@ -214,6 +242,12 @@ def execute_operation(operation: str, arrays: Dict[str, np.ndarray]) -> Any:
         return np.cosh(arrays["a"])
     elif operation == "tanh":
         return np.tanh(arrays["a"])
+    elif operation == "arcsinh":
+        return np.arcsinh(arrays["a"])
+    elif operation == "arccosh":
+        return np.arccosh(arrays["a"])
+    elif operation == "arctanh":
+        return np.arctanh(arrays["a"])
 
     # Exponential
     elif operation == "exp":
@@ -282,11 +316,7 @@ def execute_operation(operation: str, arrays: Dict[str, np.ndarray]) -> Any:
     elif operation == "linalg_qr":
         return np.linalg.qr(arrays["a"])
     elif operation == "linalg_cholesky":
-        # Create positive definite matrix: A^T * A + n*I
-        a = arrays["a"]
-        n = a.shape[0]
-        posdef = a.T @ a + np.eye(n) * n
-        return np.linalg.cholesky(posdef)
+        return np.linalg.cholesky(arrays["_posdef"])
     elif operation == "linalg_svd":
         return np.linalg.svd(arrays["a"])
     elif operation == "linalg_eig":
@@ -653,7 +683,8 @@ def execute_operation(operation: str, arrays: Dict[str, np.ndarray]) -> Any:
         shape = arrays["shape"]
         return np.random.randn(*shape)
     elif operation == "random_randint":
-        return np.random.randint(0, 100, arrays["shape"])
+        dtype = arrays.get("dtype", "int64")
+        return np.random.randint(0, 100, arrays["shape"], dtype=dtype)
     elif operation == "random_uniform":
         return np.random.uniform(0, 1, arrays["shape"])
     elif operation == "random_normal":
@@ -692,6 +723,57 @@ def execute_operation(operation: str, arrays: Dict[str, np.ndarray]) -> Any:
         else:
             size = shape
         return np.random.dirichlet(alpha, size)
+    elif operation == "random_standard_exponential":
+        return np.random.standard_exponential(arrays["shape"])
+    elif operation == "random_logistic":
+        return np.random.logistic(0.0, 1.0, arrays["shape"])
+    elif operation == "random_lognormal":
+        return np.random.lognormal(0.0, 1.0, arrays["shape"])
+    elif operation == "random_gumbel":
+        return np.random.gumbel(0.0, 1.0, arrays["shape"])
+    elif operation == "random_pareto":
+        return np.random.pareto(3.0, arrays["shape"])
+    elif operation == "random_power":
+        return np.random.power(3.0, arrays["shape"])
+    elif operation == "random_rayleigh":
+        return np.random.rayleigh(1.0, arrays["shape"])
+    elif operation == "random_weibull":
+        return np.random.weibull(3.0, arrays["shape"])
+    elif operation == "random_triangular":
+        return np.random.triangular(0.0, 0.5, 1.0, arrays["shape"])
+    elif operation == "random_standard_cauchy":
+        return np.random.standard_cauchy(arrays["shape"])
+    elif operation == "random_standard_t":
+        return np.random.standard_t(5.0, arrays["shape"])
+    elif operation == "random_wald":
+        return np.random.wald(1.0, 1.0, arrays["shape"])
+    elif operation == "random_vonmises":
+        return np.random.vonmises(0.0, 1.0, arrays["shape"])
+    elif operation == "random_zipf":
+        return np.random.zipf(2.0, arrays["shape"])
+
+    # Generator (PCG64) random
+    elif operation == "gen_random":
+        rng = np.random.default_rng(42)
+        return rng.random(tuple(arrays["shape"]))
+    elif operation == "gen_uniform":
+        rng = np.random.default_rng(42)
+        return rng.uniform(0.0, 1.0, tuple(arrays["shape"]))
+    elif operation == "gen_standard_normal":
+        rng = np.random.default_rng(42)
+        return rng.standard_normal(tuple(arrays["shape"]))
+    elif operation == "gen_normal":
+        rng = np.random.default_rng(42)
+        return rng.normal(0.0, 1.0, tuple(arrays["shape"]))
+    elif operation == "gen_exponential":
+        rng = np.random.default_rng(42)
+        return rng.exponential(1.0, tuple(arrays["shape"]))
+    elif operation == "gen_integers":
+        rng = np.random.default_rng(42)
+        return rng.integers(0, 100, tuple(arrays["shape"]))
+    elif operation == "gen_permutation":
+        rng = np.random.default_rng(42)
+        return rng.permutation(arrays["n"])
 
     # Complex operations
     elif operation == "complex_zeros":
@@ -952,6 +1034,7 @@ def main():
         )
 
         for i, spec in enumerate(specs, 1):
+            gc.collect()  # Free unreferenced objects between specs
             result = run_benchmark(spec)
             results.append(result)
 

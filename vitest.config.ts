@@ -3,8 +3,10 @@ import { playwright } from '@vitest/browser-playwright';
 
 export default defineConfig({
   test: {
+    globalSetup: ['tests/tree-shaking/global-setup.ts'],
     globals: true,
     environment: 'node',
+    reporters: ['default'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'text-summary', 'json', 'json-summary', 'html'],
@@ -17,6 +19,9 @@ export default defineConfig({
         '**/*.config.*',
         '**/test/**',
         '**/tests/**',
+        'src/common/wasm/bins/**',
+        'src/core/index.ts',
+        'src/full/index.ts',
       ],
       thresholds: {
         statements: 80,
@@ -41,23 +46,24 @@ export default defineConfig({
         test: {
           name: 'validation',
           include: ['tests/validation/**'],
-          exclude: ['**/node_modules/**', '**/*.md', '**/numpy-oracle.ts'],
+          exclude: ['**/node_modules/**', '**/*.md', '**/numpy-oracle.ts', '**/_helpers.ts', '**/_dtype-matrix.ts', '**/_*.ts'],
           environment: 'node',
         },
       }),
-      // Node.js CJS bundle test
+      // Runtime file IO tests (runs under Node, Bun, and Deno)
       defineProject({
         test: {
-          name: 'bundle-node',
-          include: ['tests/bundles/node.test.ts'],
+          name: 'runtime-io',
+          include: ['tests/runtime/**/*.test.ts'],
+          exclude: ['**/node_modules/**'],
           environment: 'node',
         },
       }),
-      // ESM bundle test
+      // ESM bundle smoke test (tests dist/esm/ with file IO)
       defineProject({
         test: {
           name: 'bundle-esm',
-          include: ['tests/bundles/esm.test.mjs'],
+          include: ['tests/bundles/node.test.ts'],
           environment: 'node',
         },
       }),
@@ -78,10 +84,51 @@ export default defineConfig({
           },
         },
       }),
+      // Full unit test suite in the browser (Playwright + Chromium)
+      // Validates that all array operations work in a real browser environment
+      defineProject({
+        test: {
+          name: 'browser-unit',
+          include: ['tests/unit/**'],
+          exclude: ['**/node_modules/**', '**/__screenshots__/**'],
+          browser: {
+            enabled: true,
+            headless: true,
+            screenshotFailures: false,
+            provider: playwright({
+              launchOptions: {
+                headless: true,
+              },
+            }),
+            instances: [{ browser: 'chromium' }],
+          },
+        },
+      }),
+      // WASM memory edge-case tests (OOM fallback, double-free, refcount, mixed inputs)
+      defineProject({
+        test: {
+          name: 'wasm-memory',
+          include: ['tests/wasm-memory/**/*.test.ts'],
+          exclude: ['**/node_modules/**'],
+          environment: 'node',
+          testTimeout: 60000,
+        },
+      }),
+      // WASM memory leak tests (validates operations don't leak WASM heap)
+      defineProject({
+        test: {
+          name: 'leaks',
+          include: ['tests/leaks/**/*.test.ts'],
+          exclude: ['**/node_modules/**'],
+          environment: 'node',
+          testTimeout: 300000, // 5 minutes — runs many specs
+        },
+      }),
       // Tree-shaking tests (tests with multiple bundlers)
-      // Runs after all other projects (groupOrder: 1) so the beforeAll can
+      // Runs after all other projects (groupOrder: 1) so the setupFile can
       // rebuild with production (ReleaseFast) WASM without clobbering dist/
       // while bundle tests are still reading from it.
+      // Uses setupFiles (not globalSetup) so the build respects project ordering.
       defineProject({
         test: {
           name: 'tree-shaking',
@@ -90,6 +137,7 @@ export default defineConfig({
           environment: 'node',
           testTimeout: 300000, // 5 minutes - bundling can take time
           sequence: { groupOrder: 1 },
+          setupFiles: ['tests/tree-shaking/setup.ts'],
         },
       }),
     ],

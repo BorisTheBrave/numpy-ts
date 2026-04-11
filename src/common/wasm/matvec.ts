@@ -5,31 +5,36 @@
  * Returns null if WASM can't handle this case.
  */
 
+import * as floatBase from './bins/matvec_float.wasm';
+import * as floatRelaxed from './bins/matvec_float-relaxed.wasm';
+import { matvec_i64, matvec_i32, matvec_i16, matvec_i8 } from './bins/matvec_int.wasm';
+import { useRelaxedKernels } from './detect';
 import {
-  matvec_f64,
-  matvec_f32,
-  matvec_c128,
-  matvec_c64,
-  matvec_i64,
-  matvec_i32,
-  matvec_i16,
-  matvec_i8,
-} from './bins/matvec.wasm';
-import { ensureMemory, resetAllocator, copyIn, alloc, copyOut } from './runtime';
+  wasmMalloc,
+  resetScratchAllocator,
+  resolveInputPtr,
+  f16InputToScratchF32,
+  f32OutputToF16Region,
+} from './runtime';
 import { ArrayStorage } from '../storage';
-import { promoteDTypes, type DType, type TypedArray } from '../dtype';
+import { effectiveDType, promoteDTypes, type DType, type TypedArray } from '../dtype';
 
 import { wasmConfig } from './config';
+
+let _float: typeof floatBase | null = null;
+function float(): typeof floatBase {
+  return (_float ??= useRelaxedKernels() ? floatRelaxed : floatBase);
+}
 
 const BASE_THRESHOLD = 128; // Minimum M*K for WASM
 
 type WasmMatvecFn = (A: number, x: number, y: number, M: number, K: number) => void;
 
 const wasmKernels: Partial<Record<DType, WasmMatvecFn>> = {
-  float64: matvec_f64,
-  float32: matvec_f32,
-  complex128: matvec_c128,
-  complex64: matvec_c64,
+  float64: (...a) => float().matvec_f64(...a),
+  float32: (...a) => float().matvec_f32(...a),
+  complex128: (...a) => float().matvec_c128(...a),
+  complex64: (...a) => float().matvec_c64(...a),
   int64: matvec_i64,
   uint64: matvec_i64,
   int32: matvec_i32,
@@ -38,6 +43,7 @@ const wasmKernels: Partial<Record<DType, WasmMatvecFn>> = {
   uint16: matvec_i16,
   int8: matvec_i8,
   uint8: matvec_i8,
+  float16: (...a) => float().matvec_f32(...a),
 };
 
 type AnyTypedArrayCtor = new (length: number) => TypedArray;
@@ -54,6 +60,7 @@ const ctorMap: Partial<Record<DType, AnyTypedArrayCtor>> = {
   uint16: Uint16Array,
   int8: Int8Array,
   uint8: Uint8Array,
+  float16: Float32Array,
 };
 
 const complexFactor: Partial<Record<DType, number>> = {
@@ -74,37 +81,63 @@ export function wasmMatvec(A: ArrayStorage, x: ArrayStorage): ArrayStorage | nul
   if (K !== x.shape[0]!) return null;
   if (M * K < BASE_THRESHOLD * wasmConfig.thresholdMultiplier) return null;
 
-  const resultDtype = promoteDTypes(A.dtype, x.dtype);
+  const resultDtype = effectiveDType(promoteDTypes(A.dtype, x.dtype));
   const kernel = wasmKernels[resultDtype];
   const Ctor = ctorMap[resultDtype];
   if (!kernel || !Ctor) return null;
 
   const factor = complexFactor[resultDtype] ?? 1;
-  const bytesPerElement = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
-  const aBytes = M * K * factor * bytesPerElement;
-  const xBytes = K * factor * bytesPerElement;
-  const outBytes = M * factor * bytesPerElement;
+  const bpe = (Ctor as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT;
+  const totalElements = M * factor;
+  const outBytes = totalElements * bpe;
+  const isF16 = resultDtype === 'float16';
 
-  ensureMemory(aBytes + xBytes + outBytes);
-  resetAllocator();
+  const outRegion = wasmMalloc(outBytes);
+  if (!outRegion) return null;
 
-  const aData = A.data.subarray(
+  wasmConfig.wasmCallCount++;
+  resetScratchAllocator();
+
+  if (isF16) {
+    const aPtr = f16InputToScratchF32(A, M * K);
+    const xPtr = f16InputToScratchF32(x, K);
+    kernel(aPtr, xPtr, outRegion.ptr, M, K);
+    const f16Region = f32OutputToF16Region(outRegion, totalElements);
+    outRegion.release();
+    if (!f16Region) return null;
+    return ArrayStorage.fromWasmRegion(
+      [M],
+      resultDtype,
+      f16Region,
+      totalElements,
+      Float16Array as unknown as new (buf: ArrayBuffer, off: number, len: number) => TypedArray
+    );
+  }
+
+  const aPtr = resolveInputPtr(
+    A.data,
+    A.isWasmBacked,
+    A.wasmPtr,
     A.offset * factor,
-    A.offset * factor + M * K * factor
-  ) as TypedArray;
-  const xData = x.data.subarray(x.offset * factor, x.offset * factor + K * factor) as TypedArray;
-
-  const aPtr = copyIn(aData);
-  const xPtr = copyIn(xData);
-  const outPtr = alloc(outBytes);
-
-  kernel(aPtr, xPtr, outPtr, M, K);
-
-  const outData = copyOut(
-    outPtr,
-    M * factor,
-    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+    M * K * factor,
+    bpe
+  );
+  const xPtr = resolveInputPtr(
+    x.data,
+    x.isWasmBacked,
+    x.wasmPtr,
+    x.offset * factor,
+    K * factor,
+    bpe
   );
 
-  return ArrayStorage.fromData(outData, [M], resultDtype);
+  kernel(aPtr, xPtr, outRegion.ptr, M, K);
+
+  return ArrayStorage.fromWasmRegion(
+    [M],
+    resultDtype,
+    outRegion,
+    totalElements,
+    Ctor as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TypedArray
+  );
 }

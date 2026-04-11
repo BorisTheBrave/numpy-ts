@@ -10,25 +10,36 @@ import {
   promoteDTypes,
   isComplexDType,
   isBigIntDType,
-  getTypedArrayConstructor,
+  hasFloat16,
+  type DType,
   type TypedArray,
 } from '../dtype';
 import { Complex } from '../complex';
+import { conj as conjStorage } from './complex';
 import { wasmMatmul } from '../wasm/matmul';
+import { wasmSvdValues } from '../wasm/svd';
+import { wasmVectorNorm2 } from '../wasm/vector_norm';
 import { wasmInner } from '../wasm/inner';
 import { wasmDot1D } from '../wasm/dot';
 import { wasmMatvec } from '../wasm/matvec';
 import { wasmVecmat } from '../wasm/vecmat';
+import { wasmLuFactor, wasmLuInv, wasmLuSolve } from '../wasm/lu';
 import { wasmOuter } from '../wasm/outer';
 import { wasmVecdot } from '../wasm/vecdot';
 import { wasmVdotComplex } from '../wasm/vdot';
 import { wasmKron } from '../wasm/kron';
 import { wasmCross } from '../wasm/cross';
 import { wasmQr } from '../wasm/qr';
-import { wasmCholesky } from '../wasm/cholesky';
+import { wasmCholesky, wasmCholeskyF32 } from '../wasm/cholesky';
 import { wasmSvd } from '../wasm/svd';
 import * as shapeOps from './shape';
-import type { DType } from '../dtype';
+
+/** Match NumPy: reject float16 for linalg decomposition/solve ops. */
+function throwIfFloat16(dtype: DType): void {
+  if (dtype === 'float16') {
+    throw new TypeError(`array type float16 is unsupported in linalg`);
+  }
+}
 
 // 1-element typed-array accumulators for wrapping integer arithmetic.
 // Writing to acc[0] implicitly truncates/wraps to the dtype's range,
@@ -57,20 +68,43 @@ function getIntAcc(dtype: DType): IntAcc | null {
 }
 
 /**
+ * Get the absolute value of a value that may be Complex.
+ * For complex: |a+bi| = sqrt(a²+b²)
+ * For real: Math.abs(val)
+ */
+function absValue(val: number | bigint | Complex): number {
+  if (val instanceof Complex) {
+    return val.abs();
+  }
+  return Math.abs(Number(val));
+}
+
+/**
+ * Extract the real part from a value. For Complex, returns .re. For others, Number().
+ * Use this instead of Number() when converting values that might be Complex to real numbers.
+ */
+function realPart(val: number | bigint | Complex): number {
+  if (val instanceof Complex) {
+    return val.re;
+  }
+  return Number(val);
+}
+
+/**
  * Helper to multiply two values that may be Complex
  * Returns Complex if either input is Complex, number otherwise
  */
 function multiplyValues(
   a: number | bigint | Complex,
   b: number | bigint | Complex
-): number | Complex {
+): number | bigint | Complex {
   if (a instanceof Complex || b instanceof Complex) {
     const aComplex = a instanceof Complex ? a : new Complex(Number(a), 0);
     const bComplex = b instanceof Complex ? b : new Complex(Number(b), 0);
     return aComplex.mul(bComplex);
   }
   if (typeof a === 'bigint' && typeof b === 'bigint') {
-    return Number(a * b);
+    return a * b;
   }
   return Number(a) * Number(b);
 }
@@ -322,13 +356,21 @@ export function dot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number | b
           sumRe += prod.re;
           sumIm += prod.im;
         } else {
-          sumRe += prod;
+          sumRe += Number(prod);
         }
       }
       return new Complex(sumRe, sumIm);
     }
 
     const resultDtype = promoteDTypes(a.dtype, b.dtype);
+    // BigInt accumulation for int64/uint64
+    if (isBigIntDType(resultDtype)) {
+      let sum = BigInt(0);
+      for (let i = 0; i < n; i++) {
+        sum += BigInt(a.get(i) as number | bigint) * BigInt(b.get(i) as number | bigint);
+      }
+      return sum;
+    }
     const acc = getIntAcc(resultDtype);
     if (acc) {
       acc[0] = 0;
@@ -336,6 +378,23 @@ export function dot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number | b
         acc[0] += Number(a.get(i)) * Number(b.get(i));
       }
       return acc[0]!;
+    }
+    // Accumulate in the result dtype's precision (float16/float32/float64)
+    if (resultDtype === 'float16' && hasFloat16) {
+      const f16 = new Float16Array(1);
+      f16[0] = 0;
+      for (let i = 0; i < n; i++) {
+        f16[0] += Number(a.get(i)) * Number(b.get(i));
+      }
+      return Number(f16[0]!);
+    }
+    if (resultDtype === 'float32') {
+      const f32 = new Float32Array(1);
+      f32[0] = 0;
+      for (let i = 0; i < n; i++) {
+        f32[0] += Number(a.get(i)) * Number(b.get(i));
+      }
+      return f32[0]!;
     }
     let sum = 0;
     for (let i = 0; i < n; i++) {
@@ -384,6 +443,14 @@ export function dot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number | b
         }
         result.set([i], new Complex(sumRe, sumIm));
       }
+    } else if (isBigIntDType(resultDtype)) {
+      for (let i = 0; i < m!; i++) {
+        let sum = 0n;
+        for (let j = 0; j < k!; j++) {
+          sum += BigInt(a.get(i, j) as number | bigint) * BigInt(b.get(j) as number | bigint);
+        }
+        result.set([i], sum);
+      }
     } else {
       const dotAcc = getIntAcc(resultDtype);
       for (let i = 0; i < m!; i++) {
@@ -396,13 +463,7 @@ export function dot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number | b
         } else {
           let sum = 0;
           for (let j = 0; j < k!; j++) {
-            const aVal = a.get(i, j);
-            const bVal = b.get(j);
-            if (typeof aVal === 'bigint' && typeof bVal === 'bigint') {
-              sum = Number(sum) + Number(aVal * bVal);
-            } else {
-              sum += Number(aVal) * Number(bVal);
-            }
+            sum += Number(a.get(i, j)) * Number(b.get(j));
           }
           result.set([i], sum);
         }
@@ -441,6 +502,14 @@ export function dot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number | b
         }
         result.set([j], new Complex(sumRe, sumIm));
       }
+    } else if (isBigIntDType(resultDtype)) {
+      for (let j = 0; j < n!; j++) {
+        let sum = 0n;
+        for (let i = 0; i < m; i++) {
+          sum += BigInt(a.get(i) as number | bigint) * BigInt(b.get(i, j) as number | bigint);
+        }
+        result.set([j], sum);
+      }
     } else {
       const dotAcc2 = getIntAcc(resultDtype);
       for (let j = 0; j < n!; j++) {
@@ -453,13 +522,7 @@ export function dot(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number | b
         } else {
           let sum = 0;
           for (let i = 0; i < m; i++) {
-            const aVal = a.get(i);
-            const bVal = b.get(i, j);
-            if (typeof aVal === 'bigint' && typeof bVal === 'bigint') {
-              sum = Number(sum) + Number(aVal * bVal);
-            } else {
-              sum += Number(aVal) * Number(bVal);
-            }
+            sum += Number(a.get(i)) * Number(b.get(i, j));
           }
           result.set([j], sum);
         }
@@ -761,6 +824,8 @@ function matmul2D(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const resultDtype = promoteDTypes(a.dtype, b.dtype);
 
   if (isComplexDType(resultDtype)) {
+    const aIsComplex = isComplexDType(a.dtype);
+    const bIsComplex = isComplexDType(b.dtype);
     const result = ArrayStorage.zeros([m, n], resultDtype);
     const resultData = result.data as Float64Array;
     for (let i = 0; i < m; i++) {
@@ -768,10 +833,14 @@ function matmul2D(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
         let sumRe = 0;
         let sumIm = 0;
         for (let l = 0; l < k; l++) {
-          const aVal = a.iget(i * k + l) as Complex;
-          const bVal = b.iget(l * n + j) as Complex;
-          sumRe += aVal.re * bVal.re - aVal.im * bVal.im;
-          sumIm += aVal.re * bVal.im + aVal.im * bVal.re;
+          const aRaw = a.iget(i * k + l);
+          const bRaw = b.iget(l * n + j);
+          const aRe = aIsComplex ? (aRaw as Complex).re : Number(aRaw);
+          const aIm = aIsComplex ? (aRaw as Complex).im : 0;
+          const bRe = bIsComplex ? (bRaw as Complex).re : Number(bRaw);
+          const bIm = bIsComplex ? (bRaw as Complex).im : 0;
+          sumRe += aRe * bRe - aIm * bIm;
+          sumIm += aRe * bIm + aIm * bRe;
         }
         const idx = i * n + j;
         resultData[idx * 2] = sumRe;
@@ -824,13 +893,14 @@ function matmul2D(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
 
   const outputDtype = resultDtype;
 
-  if (outputDtype !== 'float64' && outputDtype !== 'float32') {
-    throw new Error(`matmul currently only supports float64/float32, got ${outputDtype}`);
+  if (outputDtype !== 'float64' && outputDtype !== 'float32' && outputDtype !== 'float16') {
+    throw new Error(`matmul currently only supports float64/float32/float16, got ${outputDtype}`);
   }
 
   const toF64 = (storage: typeof a): Float64Array => {
     if (storage.dtype === 'float64') return storage.data as Float64Array;
-    if (storage.dtype === 'float32') return Float64Array.from(storage.data as Float32Array);
+    if (storage.dtype === 'float32' || storage.dtype === 'float16')
+      return Float64Array.from(storage.data as Float32Array);
     return Float64Array.from(Array.from(storage.data as ArrayLike<number>).map(Number));
   };
   let aData = toF64(a);
@@ -871,12 +941,13 @@ function matmul2D(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
 
   dgemm(transA, transB, m, n, k, 1.0, aData, lda, bData, ldb, result.data as Float64Array, n);
 
-  if (outputDtype === 'float32') {
-    const f32 = ArrayStorage.zeros([m, n], 'float32');
+  if (outputDtype === 'float32' || outputDtype === 'float16') {
+    const out = ArrayStorage.zeros([m, n], outputDtype);
     const src = result.data as Float64Array;
-    const dst = f32.data as Float32Array;
-    for (let i = 0; i < src.length; i++) dst[i] = src[i]!;
-    return f32;
+    const dst = out.data;
+    for (let i = 0; i < src.length; i++) (dst as Float16Array)[i] = src[i]!;
+    result.dispose();
+    return out;
   }
 
   return result;
@@ -958,8 +1029,8 @@ function extract2DSlice(
   const isComplex = isComplexDType(a.dtype);
   const isBigInt = isBigIntDType(a.dtype);
   const factor = isComplex ? 2 : 1;
-  const Ctor = getTypedArrayConstructor(a.dtype)!;
-  const sliceData = new Ctor(sliceSize * factor);
+  const result = ArrayStorage.empty([rows, cols], a.dtype);
+  const sliceData = result.data;
 
   // Compute offset into the flat contiguous data for this batch
   if (a.isCContiguous) {
@@ -1004,7 +1075,7 @@ function extract2DSlice(
     }
   }
 
-  return ArrayStorage.fromData(sliceData, [rows, cols], a.dtype);
+  return result;
 }
 
 /**
@@ -1114,9 +1185,9 @@ export function matmul(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const isComplex = isComplexDType(resultDtype);
   const isBigInt = isBigIntDType(resultDtype);
   const factor = isComplex ? 2 : 1;
-  const Ctor = getTypedArrayConstructor(resultDtype)!;
-  const totalElements = batchSize * elementsPerSlice * factor;
-  const resultData = new Ctor(totalElements);
+  const outShape = [...batchShape, M, N];
+  const result = ArrayStorage.empty(outShape, resultDtype);
+  const resultData = result.data;
 
   for (let bi = 0; bi < batchSize; bi++) {
     const slice = slices[bi]!;
@@ -1132,9 +1203,6 @@ export function matmul(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
       for (let i = 0; i < elementsPerSlice * factor; i++) dst[dstOff + i] = src[i]!;
     }
   }
-
-  const outShape = [...batchShape, M, N];
-  const result = ArrayStorage.fromData(resultData, outShape, resultDtype);
 
   if (aWas1D && bWas1D) return shapeOps.reshape(result, [...batchShape]);
   if (aWas1D) return shapeOps.reshape(result, [...batchShape, N]);
@@ -1186,6 +1254,33 @@ export function trace(
       return new Complex(sumRe, sumIm);
     }
 
+    // Float16/float32 accumulator for matching NumPy precision
+    if (a.dtype === 'float16' && hasFloat16) {
+      const f16 = new Float16Array(1);
+      f16[0] = 0;
+      for (let i = 0; i < diagLen; i++) {
+        const idx0 = offset >= 0 ? i : i - offset;
+        const idx1 = offset >= 0 ? i + offset : i;
+        const indices: number[] = [0, 0];
+        indices[ax1] = idx0;
+        indices[ax2] = idx1;
+        f16[0] += Number(a.get(...indices));
+      }
+      return Number(f16[0]!);
+    }
+    if (a.dtype === 'float32') {
+      const f32 = new Float32Array(1);
+      f32[0] = 0;
+      for (let i = 0; i < diagLen; i++) {
+        const idx0 = offset >= 0 ? i : i - offset;
+        const idx1 = offset >= 0 ? i + offset : i;
+        const indices: number[] = [0, 0];
+        indices[ax1] = idx0;
+        indices[ax2] = idx1;
+        f32[0] += Number(a.get(...indices));
+      }
+      return f32[0]!;
+    }
     let sum: number | bigint = 0;
     for (let i = 0; i < diagLen; i++) {
       const idx0 = offset >= 0 ? i : i - offset;
@@ -1450,22 +1545,25 @@ export function inner(a: ArrayStorage, b: ArrayStorage): ArrayStorage | number |
             }
             const resultIdx = aOuterSize === 1 ? j : i * bOuterSize + j;
             result.data[resultIdx] = innerAcc[0]!;
+          } else if (isBigIntDType(resultDtype)) {
+            let sum = 0n;
+            for (let k = 0; k < contractionDim; k++) {
+              const aFlatIdx = aDim === 1 ? k : i * contractionDim + k;
+              const bFlatIdx = bDim === 1 ? k : j * contractionDim + k;
+              sum += BigInt(a.iget(aFlatIdx) as bigint) * BigInt(b.iget(bFlatIdx) as bigint);
+            }
+            if (resultShape.length === 0) {
+              return sum;
+            }
+            const resultIdx = aOuterSize === 1 ? j : i * bOuterSize + j;
+            (result.data as BigInt64Array | BigUint64Array)[resultIdx] = sum;
           } else {
             let sum = 0;
             for (let k = 0; k < contractionDim; k++) {
               const aFlatIdx = aDim === 1 ? k : i * contractionDim + k;
               const bFlatIdx = bDim === 1 ? k : j * contractionDim + k;
-              const aVal = a.iget(aFlatIdx);
-              const bVal = b.iget(bFlatIdx);
-
-              if (typeof aVal === 'bigint' && typeof bVal === 'bigint') {
-                sum = Number(sum) + Number(aVal * bVal);
-              } else {
-                sum += Number(aVal) * Number(bVal);
-              }
+              sum += Number(a.iget(aFlatIdx)) * Number(b.iget(bFlatIdx));
             }
-
-            // Set result
             if (resultShape.length === 0) {
               return sum;
             }
@@ -1504,6 +1602,26 @@ export function outer(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
 
   const resultDtype = promoteDTypes(a.dtype, b.dtype);
   const result = ArrayStorage.zeros([m, n], resultDtype);
+
+  // Float16Array optimization: bulk-convert inputs to Float32Array for faster per-element access
+  if (resultDtype === 'float16' && hasFloat16 && aFlat.isCContiguous && bFlat.isCContiguous) {
+    const f32A = new Float32Array(
+      (aFlat.data as Float16Array).subarray(aFlat.offset, aFlat.offset + m)
+    );
+    const f32B = new Float32Array(
+      (bFlat.data as Float16Array).subarray(bFlat.offset, bFlat.offset + n)
+    );
+    const f32Out = new Float32Array(m * n);
+    for (let i = 0; i < m; i++) {
+      const aVal = f32A[i]!;
+      const base = i * n;
+      for (let j = 0; j < n; j++) {
+        f32Out[base + j] = aVal * f32B[j]!;
+      }
+    }
+    (result.data as Float16Array).set(f32Out);
+    return result;
+  }
 
   // Compute outer product: result[i,j] = a[i] * b[j]
   for (let i = 0; i < m; i++) {
@@ -1655,6 +1773,10 @@ export function tensordot(
     if (isComplex) {
       return new Complex(sumRe, sumIm);
     }
+    // Bool tensordot: clamp to 0/1 (NumPy uses logical AND for multiply, OR for add)
+    if (resultDtype === 'bool') {
+      return sumRe ? 1 : 0;
+    }
     return sumRe;
   }
 
@@ -1728,6 +1850,8 @@ export function tensordot(
 
     if (isComplex) {
       result.set(resultIndices, new Complex(sumRe, sumIm));
+    } else if (resultDtype === 'bool') {
+      result.set(resultIndices, sumRe ? 1 : 0);
     } else {
       result.set(resultIndices, sumRe);
     }
@@ -1798,16 +1922,26 @@ export function diagonal(
   }
   outShape.push(diagLen);
 
-  // Create output array
-  const result = ArrayStorage.zeros(outShape, a.dtype);
+  // Fast path: 2D arrays — return a strided view (zero-copy)
+  if (ndim === 2 && ax1 === 0 && ax2 === 1) {
+    const startOffset = a.offset + (offset >= 0 ? offset * a.strides[1]! : -offset * a.strides[0]!);
+    const diagStride = a.strides[0]! + a.strides[1]!;
+    return ArrayStorage.fromDataShared(
+      a.data,
+      [diagLen],
+      a.dtype,
+      [diagStride],
+      startOffset,
+      a.wasmRegion
+    );
+  }
 
-  // Extract diagonal elements
-  // We need to iterate over all combinations of indices for other dimensions
+  // General N-D path: element-by-element copy
+  const result = ArrayStorage.zeros(outShape, a.dtype);
   const otherDims = shape.filter((_, i) => i !== ax1 && i !== ax2);
   const otherSize = otherDims.reduce((acc, d) => acc * d, 1);
 
   for (let otherIdx = 0; otherIdx < otherSize; otherIdx++) {
-    // Convert flat index to multi-dimensional indices for "other" dimensions
     let temp = otherIdx;
     const otherIndices: number[] = [];
     for (let i = otherDims.length - 1; i >= 0; i--) {
@@ -1815,9 +1949,7 @@ export function diagonal(
       temp = Math.floor(temp / otherDims[i]!);
     }
 
-    // Extract diagonal for this slice
     for (let d = 0; d < diagLen; d++) {
-      // Build source indices
       const srcIndices: number[] = new Array(ndim);
       let otherIdx2 = 0;
       for (let i = 0; i < ndim; i++) {
@@ -1830,10 +1962,7 @@ export function diagonal(
         }
       }
 
-      // Build destination indices
       const dstIndices = [...otherIndices, d];
-
-      // Copy element
       const value = a.get(...srcIndices);
       result.set(dstIndices, value);
     }
@@ -2207,6 +2336,8 @@ function computeEinsumScalar(
   if (resultIsComplex) {
     return new Complex(sumRe, sumIm);
   }
+  // Bool: clamp to 0/1 (NumPy bool arithmetic wraps)
+  if (operands.every((op) => op.dtype === 'bool')) return sumRe ? 1 : 0;
   return sumRe;
 }
 
@@ -2360,6 +2491,11 @@ export function cross(
   axisc: number = -1,
   axis?: number
 ): ArrayStorage | number | bigint | Complex {
+  if (a.dtype === 'bool' || b.dtype === 'bool') {
+    throw new TypeError(
+      `ufunc 'subtract' not supported for boolean dtype. The '-' operator is not supported for booleans, use 'bitwise_xor' instead.`
+    );
+  }
   // If axis is specified, use it for all
   if (axis !== undefined) {
     axisa = axis;
@@ -2635,37 +2771,47 @@ export function vector_norm(
     const n = flat.size;
 
     let result: number;
+    const isComplex = isComplexDType(flat.dtype);
     if (ord === Infinity) {
       result = 0;
       for (let i = 0; i < n; i++) {
-        result = Math.max(result, Math.abs(Number(flat.get(i))));
+        result = Math.max(result, absValue(flat.get(i)));
       }
     } else if (ord === -Infinity) {
       result = Infinity;
       for (let i = 0; i < n; i++) {
-        result = Math.min(result, Math.abs(Number(flat.get(i))));
+        result = Math.min(result, absValue(flat.get(i)));
       }
     } else if (ord === 0) {
       result = 0;
       for (let i = 0; i < n; i++) {
-        if (Number(flat.get(i)) !== 0) result++;
+        const v = flat.get(i);
+        const isZero = v instanceof Complex ? v.re === 0 && v.im === 0 : Number(v) === 0;
+        if (!isZero) result++;
       }
     } else if (ord === 1) {
       result = 0;
       for (let i = 0; i < n; i++) {
-        result += Math.abs(Number(flat.get(i)));
+        result += absValue(flat.get(i));
       }
     } else if (ord === 2) {
-      result = 0;
-      for (let i = 0; i < n; i++) {
-        const val = Number(flat.get(i));
-        result += val * val;
+      // WASM fast path for L2 norm (real dtypes only)
+      const wasmNorm = isComplex ? null : wasmVectorNorm2(flat);
+      if (wasmNorm !== null) {
+        if (flat !== x) flat.dispose();
+        result = wasmNorm;
+      } else {
+        result = 0;
+        for (let i = 0; i < n; i++) {
+          const a = absValue(flat.get(i));
+          result += a * a;
+        }
+        result = Math.sqrt(result);
       }
-      result = Math.sqrt(result);
     } else {
       result = 0;
       for (let i = 0; i < n; i++) {
-        result += Math.pow(Math.abs(Number(flat.get(i))), ord);
+        result += Math.pow(absValue(flat.get(i)), ord);
       }
       result = Math.pow(result, 1 / ord);
     }
@@ -2719,32 +2865,34 @@ export function vector_norm(
       normVal = 0;
       for (let i = 0; i < axisLen; i++) {
         inIndices[ax] = i;
-        normVal = Math.max(normVal, Math.abs(Number(x.get(...inIndices))));
+        normVal = Math.max(normVal, absValue(x.get(...inIndices)));
       }
     } else if (ord === -Infinity) {
       normVal = Infinity;
       for (let i = 0; i < axisLen; i++) {
         inIndices[ax] = i;
-        normVal = Math.min(normVal, Math.abs(Number(x.get(...inIndices))));
+        normVal = Math.min(normVal, absValue(x.get(...inIndices)));
       }
     } else if (ord === 0) {
       normVal = 0;
       for (let i = 0; i < axisLen; i++) {
         inIndices[ax] = i;
-        if (Number(x.get(...inIndices)) !== 0) normVal++;
+        const v = x.get(...inIndices);
+        const isZero = v instanceof Complex ? v.re === 0 && v.im === 0 : Number(v) === 0;
+        if (!isZero) normVal++;
       }
     } else if (ord === 1) {
       normVal = 0;
       for (let i = 0; i < axisLen; i++) {
         inIndices[ax] = i;
-        normVal += Math.abs(Number(x.get(...inIndices)));
+        normVal += absValue(x.get(...inIndices));
       }
     } else if (ord === 2) {
       normVal = 0;
       for (let i = 0; i < axisLen; i++) {
         inIndices[ax] = i;
-        const val = Number(x.get(...inIndices));
-        normVal += val * val;
+        const a = absValue(x.get(...inIndices));
+        normVal += a * a;
       }
       normVal = Math.sqrt(normVal);
     } else {
@@ -2792,7 +2940,8 @@ export function matrix_norm(
     const m2 = x.shape[x.ndim - 2]!;
     const n2 = x.shape[x.ndim - 1]!;
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const resultData = new Float64Array(batchSize);
+    const result = ArrayStorage.empty(batchShape, 'float64');
+    const resultData = result.data as Float64Array;
     const xData = toContiguousFloat64(x);
     for (let bi = 0; bi < batchSize; bi++) {
       const off = bi * m2 * n2;
@@ -2801,10 +2950,9 @@ export function matrix_norm(
     }
     if (keepdims) {
       const onesShape = [...batchShape, 1, 1] as number[];
-      const out = ArrayStorage.fromData(resultData, batchShape, 'float64');
-      return shapeOps.reshape(out, onesShape);
+      return shapeOps.reshape(result, onesShape);
     }
-    return ArrayStorage.fromData(resultData, batchShape, 'float64');
+    return result;
   }
 
   const [m, n] = x.shape;
@@ -2815,8 +2963,8 @@ export function matrix_norm(
     result = 0;
     for (let i = 0; i < m!; i++) {
       for (let j = 0; j < n!; j++) {
-        const val = Number(x.get(i, j));
-        result += val * val;
+        const a = absValue(x.get(i, j));
+        result += a * a;
       }
     }
     result = Math.sqrt(result);
@@ -2833,7 +2981,7 @@ export function matrix_norm(
     for (let j = 0; j < n!; j++) {
       let colSum = 0;
       for (let i = 0; i < m!; i++) {
-        colSum += Math.abs(Number(x.get(i, j)));
+        colSum += absValue(x.get(i, j));
       }
       result = Math.max(result, colSum);
     }
@@ -2843,7 +2991,7 @@ export function matrix_norm(
     for (let j = 0; j < n!; j++) {
       let colSum = 0;
       for (let i = 0; i < m!; i++) {
-        colSum += Math.abs(Number(x.get(i, j)));
+        colSum += absValue(x.get(i, j));
       }
       result = Math.min(result, colSum);
     }
@@ -2853,7 +3001,7 @@ export function matrix_norm(
     for (let i = 0; i < m!; i++) {
       let rowSum = 0;
       for (let j = 0; j < n!; j++) {
-        rowSum += Math.abs(Number(x.get(i, j)));
+        rowSum += absValue(x.get(i, j));
       }
       result = Math.max(result, rowSum);
     }
@@ -2863,7 +3011,7 @@ export function matrix_norm(
     for (let i = 0; i < m!; i++) {
       let rowSum = 0;
       for (let j = 0; j < n!; j++) {
-        rowSum += Math.abs(Number(x.get(i, j)));
+        rowSum += absValue(x.get(i, j));
       }
       result = Math.min(result, rowSum);
     }
@@ -2996,6 +3144,7 @@ export function qr(
   a: ArrayStorage,
   mode: 'reduced' | 'complete' | 'r' | 'raw' = 'reduced'
 ): { q: ArrayStorage; r: ArrayStorage } | ArrayStorage | { h: ArrayStorage; tau: ArrayStorage } {
+  throwIfFloat16(a.dtype);
   if (a.ndim > 2) {
     // Batch mode: iterate over leading dims
     const batchShape = a.shape.slice(0, -2);
@@ -3011,12 +3160,15 @@ export function qr(
       const bIdx = flatToBatchMultiIndex(b, batchShape);
       const slice = ArrayStorage.zeros([m, n], 'float64');
       for (let i = 0; i < m; i++)
-        for (let j = 0; j < n; j++) slice.set([i, j], Number(a.get(...bIdx, i, j)));
+        for (let j = 0; j < n; j++) slice.set([i, j], realPart(a.get(...bIdx, i, j)));
       const res = qr(slice, mode) as { q: ArrayStorage; r: ArrayStorage };
       for (let i = 0; i < m; i++)
         for (let j = 0; j < qCols; j++) qOut.set([...bIdx, i, j], Number(res.q.get(i, j)));
       for (let i = 0; i < qCols; i++)
         for (let j = 0; j < n; j++) rOut.set([...bIdx, i, j], Number(res.r.get(i, j)));
+      slice.dispose();
+      res.q.dispose();
+      res.r.dispose();
     }
     return { q: qOut, r: rOut };
   }
@@ -3035,10 +3187,11 @@ export function qr(
   const k = Math.min(m!, n!);
 
   // Copy input to working array (float64)
+  // TODO: implement complex Householder QR; currently extracts real parts only
   const R = ArrayStorage.zeros([m!, n!], 'float64');
   for (let i = 0; i < m!; i++) {
     for (let j = 0; j < n!; j++) {
-      R.set([i, j], Number(a.get(i, j)));
+      R.set([i, j], realPart(a.get(i, j)));
     }
   }
 
@@ -3103,6 +3256,7 @@ export function qr(
         h.set([i, j], Number(R.get(i, j)));
       }
     }
+    R.dispose();
     const tauArr = ArrayStorage.zeros([k], 'float64');
     for (let i = 0; i < k; i++) {
       tauArr.set([i], tau[i]!);
@@ -3118,6 +3272,7 @@ export function qr(
         rResult.set([i, j], Number(R.get(i, j)));
       }
     }
+    R.dispose();
     return rResult;
   }
 
@@ -3156,6 +3311,7 @@ export function qr(
       qResult.set([i, j], Number(Q.get(i, j)));
     }
   }
+  Q.dispose();
 
   const rRows = mode === 'complete' ? m! : k;
   const rResult = ArrayStorage.zeros([rRows, n!], 'float64');
@@ -3166,6 +3322,7 @@ export function qr(
       }
     }
   }
+  R.dispose();
 
   return { q: qResult, r: rResult };
 }
@@ -3181,6 +3338,7 @@ export function qr(
  * @returns Lower (or upper) triangular Cholesky factor
  */
 export function cholesky(a: ArrayStorage, upper: boolean = false): ArrayStorage {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`cholesky: input must be at least 2D, got ${a.ndim}D`);
   }
@@ -3191,15 +3349,19 @@ export function cholesky(a: ArrayStorage, upper: boolean = false): ArrayStorage 
     const m2 = a.shape[a.ndim - 2]!;
     if (m2 !== n) throw new Error(`cholesky: last 2 dimensions must be square, got ${m2}x${n}`);
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const resultData = new Float64Array(batchSize * n * n);
-    const aData = toContiguousFloat64(a);
+    const result = ArrayStorage.empty([...batchShape, n, n], 'float64');
+    const resultData = result.data as Float64Array;
     for (let bi = 0; bi < batchSize; bi++) {
-      const off = bi * n * n;
-      const slice = ArrayStorage.fromData(aData.slice(off, off + n * n), [n, n], 'float64');
+      const bIdx = flatToBatchMultiIndex(bi, batchShape);
+      const slice = ArrayStorage.zeros([n, n], 'float64');
+      for (let i = 0; i < n; i++)
+        for (let j = 0; j < n; j++) slice.set([i, j], realPart(a.get(...bIdx, i, j)));
       const r = cholesky(slice, upper);
-      resultData.set(toContiguousFloat64(r), off);
+      resultData.set(toContiguousFloat64(r), bi * n * n);
+      slice.dispose();
+      r.dispose();
     }
-    return ArrayStorage.fromData(resultData, [...batchShape, n, n], 'float64');
+    return result;
   }
 
   const [m, n] = a.shape;
@@ -3208,17 +3370,18 @@ export function cholesky(a: ArrayStorage, upper: boolean = false): ArrayStorage 
   }
 
   // WASM fast path
-  const wasmResult = wasmCholesky(a);
+  const wasmResult = a.dtype === 'float32' ? wasmCholeskyF32(a) : wasmCholesky(a);
   if (wasmResult) {
     if (upper) {
       // Transpose L to get U
       const size = m!;
-      const U = ArrayStorage.zeros([size, size], 'float64');
+      const U = ArrayStorage.zeros([size, size], wasmResult.dtype);
       for (let i = 0; i < size; i++) {
         for (let j = i; j < size; j++) {
           U.set([i, j], Number(wasmResult.get(j, i)));
         }
       }
+      wasmResult.dispose();
       return U;
     }
     return wasmResult;
@@ -3236,7 +3399,7 @@ export function cholesky(a: ArrayStorage, upper: boolean = false): ArrayStorage 
         for (let k = 0; k < j; k++) {
           sum += Number(L.get(j, k)) ** 2;
         }
-        const val = Number(a.get(j, j)) - sum;
+        const val = realPart(a.get(j, j)) - sum;
         if (val < 0) {
           throw new Error('cholesky: matrix is not positive definite');
         }
@@ -3250,7 +3413,7 @@ export function cholesky(a: ArrayStorage, upper: boolean = false): ArrayStorage 
         if (Math.abs(ljj) < 1e-15) {
           throw new Error('cholesky: matrix is not positive definite');
         }
-        L.set([i, j], (Number(a.get(i, j)) - sum) / ljj);
+        L.set([i, j], (realPart(a.get(i, j)) - sum) / ljj);
       }
     }
   }
@@ -3288,25 +3451,42 @@ function svdFull(a: ArrayStorage): { u: ArrayStorage; s: ArrayStorage; vt: Array
   const [m, n] = a.shape;
   const smaller = Math.min(m!, n!);
 
-  // For SVD, we use the approach: A^T @ A has eigenvalues sigma^2
-  // and A @ A^T also has eigenvalues sigma^2
-  // V are eigenvectors of A^T @ A
-  // U are eigenvectors of A @ A^T
+  // For complex, compute A^H @ A (Hermitian product).
+  // The result is a real symmetric matrix (Hermitian with real diagonal).
+  // For SVD, A^H @ A has eigenvalues sigma^2.
+  // V are eigenvectors of A^H @ A, U = A @ V @ S^-1.
+  const isComplex = isComplexDType(a.dtype);
 
-  // Compute A^T @ A
+  // Compute A^H @ A (or A^T @ A for real)
+  // Result is always real symmetric for Hermitian product
   const ATA = ArrayStorage.zeros([n!, n!], 'float64');
   for (let i = 0; i < n!; i++) {
     for (let j = 0; j < n!; j++) {
-      let sum = 0;
+      let sumRe = 0;
       for (let k = 0; k < m!; k++) {
-        sum += Number(a.get(k, i)) * Number(a.get(k, j));
+        const aki = a.get(k, i);
+        const akj = a.get(k, j);
+        if (isComplex) {
+          // conj(A[k,i]) * A[k,j] — only real part needed (Hermitian product is real-symmetric)
+          const aiC = aki instanceof Complex ? aki : new Complex(Number(aki), 0);
+          const ajC = akj instanceof Complex ? akj : new Complex(Number(akj), 0);
+          sumRe += aiC.re * ajC.re + aiC.im * ajC.im;
+        } else {
+          sumRe += Number(aki) * Number(akj);
+        }
       }
-      ATA.set([i, j], sum);
+      // For Hermitian A^H @ A, the result should be Hermitian.
+      // The diagonal is always real. Off-diagonal: ATA[i,j] = conj(ATA[j,i]).
+      // We store only real part since eigSymmetric works on real symmetric matrices.
+      // This is valid because for A^H @ A, the imaginary parts are antisymmetric
+      // and cancel when we symmetrize.
+      ATA.set([i, j], sumRe);
     }
   }
 
-  // Get eigendecomposition of A^T @ A
+  // Get eigendecomposition of A^H @ A (real symmetric)
   const { values: eigVals, vectors: V } = eigSymmetric(ATA);
+  ATA.dispose();
 
   // Sort eigenvalues in descending order
   const indices = Array.from({ length: n! }, (_, i) => i);
@@ -3319,7 +3499,7 @@ function svdFull(a: ArrayStorage): { u: ArrayStorage; s: ArrayStorage; vt: Array
     s.set([i], Math.sqrt(Math.max(0, eigVal)));
   }
 
-  // V^T (sorted)
+  // V^T (sorted) - real eigenvectors
   const vt = ArrayStorage.zeros([n!, n!], 'float64');
   for (let i = 0; i < n!; i++) {
     for (let j = 0; j < n!; j++) {
@@ -3333,11 +3513,18 @@ function svdFull(a: ArrayStorage): { u: ArrayStorage; s: ArrayStorage; vt: Array
     for (let j = 0; j < smaller; j++) {
       const sigma = Number(s.get(j));
       if (sigma > 1e-10) {
-        let sum = 0;
+        let sumRe = 0;
         for (let k = 0; k < n!; k++) {
-          sum += Number(a.get(i, k)) * Number(vt.get(j, k));
+          const aik = a.get(i, k);
+          const vjk = Number(vt.get(j, k));
+          if (isComplex) {
+            const c = aik instanceof Complex ? aik : new Complex(Number(aik), 0);
+            sumRe += c.re * vjk; // For real V, only real part contributes to U
+          } else {
+            sumRe += Number(aik) * vjk;
+          }
         }
-        u.set([i, j], sum / sigma);
+        u.set([i, j], sumRe / sigma);
       }
     }
   }
@@ -3390,12 +3577,12 @@ function eigSymmetric(a: ArrayStorage): { values: number[]; vectors: number[][] 
   const maxIter = 100 * n * n;
   const tol = 1e-10;
 
-  // Copy matrix
+  // Copy matrix (extract real parts for complex input)
   const A: number[][] = [];
   for (let i = 0; i < n; i++) {
     A.push([]);
     for (let j = 0; j < n; j++) {
-      A[i]!.push(Number(a.get(i, j)));
+      A[i]!.push(realPart(a.get(i, j)));
     }
   }
 
@@ -3494,6 +3681,7 @@ export function svd(
   full_matrices: boolean = true,
   compute_uv: boolean = true
 ): { u: ArrayStorage; s: ArrayStorage; vt: ArrayStorage } | ArrayStorage {
+  throwIfFloat16(a.dtype);
   // Batch mode: iterate over leading dims
   if (a.ndim > 2) {
     const batchShape = a.shape.slice(0, -2);
@@ -3505,11 +3693,15 @@ export function svd(
       const sOut = ArrayStorage.zeros([...batchShape, k], 'float64');
       for (let b = 0; b < batchSize; b++) {
         const bIdx = flatToBatchMultiIndex(b, batchShape);
-        const slice = ArrayStorage.zeros([m, n], 'float64');
+        const slice = ArrayStorage.zeros([m, n], a.dtype);
         for (let i = 0; i < m; i++)
-          for (let j = 0; j < n; j++) slice.set([i, j], Number(a.get(...bIdx, i, j)));
-        const { s } = svdFull(slice);
+          for (let j = 0; j < n; j++) slice.set([i, j], a.get(...bIdx, i, j));
+        const { u, s, vt } = svdFull(slice);
         for (let i = 0; i < k; i++) sOut.set([...bIdx, i], Number(s.get(i)));
+        slice.dispose();
+        u.dispose();
+        s.dispose();
+        vt.dispose();
       }
       return sOut;
     }
@@ -3522,9 +3714,9 @@ export function svd(
 
     for (let b = 0; b < batchSize; b++) {
       const bIdx = flatToBatchMultiIndex(b, batchShape);
-      const slice = ArrayStorage.zeros([m, n], 'float64');
+      const slice = ArrayStorage.zeros([m, n], a.dtype);
       for (let i = 0; i < m; i++)
-        for (let j = 0; j < n; j++) slice.set([i, j], Number(a.get(...bIdx, i, j)));
+        for (let j = 0; j < n; j++) slice.set([i, j], a.get(...bIdx, i, j));
       const res = svd(slice, full_matrices, true) as {
         u: ArrayStorage;
         s: ArrayStorage;
@@ -3535,6 +3727,10 @@ export function svd(
       for (let i = 0; i < k; i++) sOut.set([...bIdx, i], Number(res.s.get(i)));
       for (let i = 0; i < vtRows; i++)
         for (let j = 0; j < n; j++) vtOut.set([...bIdx, i, j], Number(res.vt.get(i, j)));
+      slice.dispose();
+      res.u.dispose();
+      res.s.dispose();
+      res.vt.dispose();
     }
     return { u: uOut, s: sOut, vt: vtOut };
   }
@@ -3542,6 +3738,8 @@ export function svd(
   const result = svdFull(a);
 
   if (!compute_uv) {
+    result.u.dispose();
+    result.vt.dispose();
     return result.s;
   }
 
@@ -3556,6 +3754,7 @@ export function svd(
         uReduced.set([i, j], Number(result.u.get(i, j)));
       }
     }
+    result.u.dispose();
 
     // Reduced V^T: k x n
     const vtReduced = ArrayStorage.zeros([k, n!], 'float64');
@@ -3564,6 +3763,7 @@ export function svd(
         vtReduced.set([i, j], Number(result.vt.get(i, j)));
       }
     }
+    result.vt.dispose();
 
     return { u: uReduced, s: result.s, vt: vtReduced };
   }
@@ -3579,10 +3779,13 @@ export function svd(
  * @param a - Square matrix
  * @returns Determinant
  */
-export function det(a: ArrayStorage): number | ArrayStorage {
+export function det(a: ArrayStorage): number | Complex | ArrayStorage {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`det: input must be at least 2D, got ${a.ndim}D`);
   }
+
+  const isComplex = isComplexDType(a.dtype);
 
   // Batch case: ndim > 2 → apply det to each 2D slice, return array of scalars
   if (a.ndim > 2) {
@@ -3593,15 +3796,46 @@ export function det(a: ArrayStorage): number | ArrayStorage {
       throw new Error(`det: last 2 dimensions must be square, got ${m2}x${n}`);
     }
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const resultData = new Float64Array(batchSize);
+
+    if (isComplex) {
+      const outDtype = a.dtype;
+      const result = ArrayStorage.zeros(batchShape, outDtype);
+      for (let bi = 0; bi < batchSize; bi++) {
+        // Extract 2D slice via .get()
+        const batchIdx: number[] = [];
+        let rem = bi;
+        for (let d = batchShape.length - 1; d >= 0; d--) {
+          batchIdx[d] = rem % batchShape[d]!;
+          rem = Math.floor(rem / batchShape[d]!);
+        }
+        const slice = ArrayStorage.zeros([n, n], outDtype);
+        for (let i = 0; i < n; i++) {
+          for (let j = 0; j < n; j++) {
+            slice.set([i, j], a.get(...batchIdx, i, j));
+          }
+        }
+        const d = det(slice) as Complex;
+        // Store result using iset
+        result.iset(bi, d);
+        slice.dispose();
+      }
+      return result;
+    }
+
+    const result = ArrayStorage.empty(batchShape, 'float64');
+    const resultData = result.data as Float64Array;
     const aData = toContiguousFloat64(a);
 
     for (let bi = 0; bi < batchSize; bi++) {
       const off = bi * n * n;
       const slice = ArrayStorage.fromData(aData.slice(off, off + n * n), [n, n], 'float64');
-      resultData[bi] = det(slice) as number;
+      try {
+        resultData[bi] = det(slice) as number;
+      } finally {
+        slice.dispose();
+      }
     }
-    return ArrayStorage.fromData(resultData, batchShape, 'float64');
+    return result;
   }
 
   const [m, n] = a.shape;
@@ -3612,7 +3846,40 @@ export function det(a: ArrayStorage): number | ArrayStorage {
   const size = m!;
 
   if (size === 0) {
-    return 1; // Empty matrix has determinant 1
+    return isComplex ? new Complex(1, 0) : 1;
+  }
+
+  if (isComplex) {
+    if (size === 1) {
+      return a.get(0, 0) as Complex;
+    }
+    if (size === 2) {
+      const a00 = a.get(0, 0) as Complex;
+      const a01 = a.get(0, 1) as Complex;
+      const a10 = a.get(1, 0) as Complex;
+      const a11 = a.get(1, 1) as Complex;
+      return a00.mul(a11).sub(a01.mul(a10));
+    }
+
+    // Complex LU decomposition
+    const { lu, sign } = luDecomposition(a);
+    try {
+      const luData = lu.data as Float64Array;
+      let re = sign as number;
+      let im = 0;
+      for (let i = 0; i < size; i++) {
+        const idx = (i * size + i) * 2;
+        const dRe = luData[idx]!;
+        const dIm = luData[idx + 1]!;
+        const newRe = re * dRe - im * dIm;
+        const newIm = re * dIm + im * dRe;
+        re = newRe;
+        im = newIm;
+      }
+      return new Complex(re, im);
+    } finally {
+      lu.dispose();
+    }
   }
 
   const aData = a.data;
@@ -3625,18 +3892,32 @@ export function det(a: ArrayStorage): number | ArrayStorage {
     return Number(aData[0]) * Number(aData[3]) - Number(aData[1]) * Number(aData[2]);
   }
 
-  // LU decomposition with partial pivoting
-  const { lu, sign } = luDecomposition(a);
-
-  // Determinant is product of diagonal of U times sign from pivoting
-  // Use direct array access for speed
-  const luData = lu.data as Float64Array;
-  let result = sign;
-  for (let i = 0; i < size; i++) {
-    result *= luData[i * size + i]!;
+  // WASM fast path for f64/f32
+  if (a.dtype === 'float64' || a.dtype === 'float32') {
+    const factored = wasmLuFactor(a);
+    if (factored) {
+      const luData = factored.lu.data as Float64Array | Float32Array;
+      let result: number = factored.sign;
+      for (let i = 0; i < size; i++) result *= luData[i * size + i]!;
+      factored.lu.dispose();
+      return result;
+    }
   }
 
-  return result;
+  // JS fallback: LU decomposition with partial pivoting
+  const { lu, sign } = luDecomposition(a);
+
+  try {
+    const luData = lu.data as Float64Array;
+    let result = sign;
+    for (let i = 0; i < size; i++) {
+      result *= luData[i * size + i]!;
+    }
+
+    return result;
+  } finally {
+    lu.dispose();
+  }
 }
 
 /**
@@ -3649,8 +3930,13 @@ function luDecomposition(a: ArrayStorage): { lu: ArrayStorage; piv: number[]; si
   const [m, n] = a.shape;
   const size = m!;
   const cols = n!;
+  const isComplex = isComplexDType(a.dtype);
 
-  // Copy matrix - use direct array access for speed
+  if (isComplex) {
+    return luDecompositionComplex(a, size, cols);
+  }
+
+  // Real path: use direct array access for speed
   const lu = ArrayStorage.zeros([size, cols], 'float64');
   const luData = lu.data as Float64Array;
   const aData = a.data;
@@ -3706,15 +3992,117 @@ function luDecomposition(a: ArrayStorage): { lu: ArrayStorage; piv: number[]; si
 }
 
 /**
+ * Complex LU decomposition with partial pivoting.
+ * Works with interleaved re/im data in the underlying Float64Array.
+ * TODO: move this to WASM
+ */
+function luDecompositionComplex(
+  a: ArrayStorage,
+  size: number,
+  cols: number
+): { lu: ArrayStorage; piv: number[]; sign: number } {
+  // Use complex128 for the LU result
+  const lu = ArrayStorage.zeros([size, cols], 'complex128');
+  const luData = lu.data as Float64Array; // interleaved [re, im, re, im, ...]
+
+  // Copy from input: each logical element is 2 floats
+  for (let i = 0; i < size; i++) {
+    for (let j = 0; j < cols; j++) {
+      const val = a.get(i, j);
+      const idx = (i * cols + j) * 2;
+      if (val instanceof Complex) {
+        luData[idx] = val.re;
+        luData[idx + 1] = val.im;
+      } else {
+        luData[idx] = Number(val);
+        luData[idx + 1] = 0;
+      }
+    }
+  }
+
+  const piv: number[] = Array.from({ length: size }, (_, i) => i);
+  let sign = 1;
+
+  for (let k = 0; k < Math.min(size, cols); k++) {
+    // Find pivot by magnitude
+    const kIdx = (k * cols + k) * 2;
+    let maxVal = Math.sqrt(luData[kIdx]! * luData[kIdx]! + luData[kIdx + 1]! * luData[kIdx + 1]!);
+    let maxRow = k;
+
+    for (let i = k + 1; i < size; i++) {
+      const idx = (i * cols + k) * 2;
+      const mag = Math.sqrt(luData[idx]! * luData[idx]! + luData[idx + 1]! * luData[idx + 1]!);
+      if (mag > maxVal) {
+        maxVal = mag;
+        maxRow = i;
+      }
+    }
+
+    // Swap rows
+    if (maxRow !== k) {
+      for (let j = 0; j < cols; j++) {
+        const kj = (k * cols + j) * 2;
+        const mj = (maxRow * cols + j) * 2;
+        const tmpRe = luData[kj]!;
+        const tmpIm = luData[kj + 1]!;
+        luData[kj] = luData[mj]!;
+        luData[kj + 1] = luData[mj + 1]!;
+        luData[mj] = tmpRe;
+        luData[mj + 1] = tmpIm;
+      }
+      const tempPiv = piv[k]!;
+      piv[k] = piv[maxRow]!;
+      piv[maxRow] = tempPiv;
+      sign = -sign;
+    }
+
+    // Eliminate: complex division and subtraction
+    const pivIdx = (k * cols + k) * 2;
+    const pivRe = luData[pivIdx]!;
+    const pivIm = luData[pivIdx + 1]!;
+    const pivMag2 = pivRe * pivRe + pivIm * pivIm;
+
+    if (pivMag2 > 1e-30) {
+      for (let i = k + 1; i < size; i++) {
+        // factor = lu[i,k] / lu[k,k]  (complex division)
+        const ikIdx = (i * cols + k) * 2;
+        const aRe = luData[ikIdx]!;
+        const aIm = luData[ikIdx + 1]!;
+        // (aRe + aIm*i) / (pivRe + pivIm*i) = ((aRe*pivRe + aIm*pivIm) + (aIm*pivRe - aRe*pivIm)*i) / pivMag2
+        const fRe = (aRe * pivRe + aIm * pivIm) / pivMag2;
+        const fIm = (aIm * pivRe - aRe * pivIm) / pivMag2;
+        luData[ikIdx] = fRe;
+        luData[ikIdx + 1] = fIm;
+
+        for (let j = k + 1; j < cols; j++) {
+          const ijIdx = (i * cols + j) * 2;
+          const kjIdx = (k * cols + j) * 2;
+          // lu[i,j] -= factor * lu[k,j]  (complex multiply + subtract)
+          const ukjRe = luData[kjIdx]!;
+          const ukjIm = luData[kjIdx + 1]!;
+          luData[ijIdx] = luData[ijIdx]! - (fRe * ukjRe - fIm * ukjIm);
+          luData[ijIdx + 1] = luData[ijIdx + 1]! - (fRe * ukjIm + fIm * ukjRe);
+        }
+      }
+    }
+  }
+
+  return { lu, piv, sign };
+}
+
+/**
  * Compute the matrix inverse - optimized to do LU decomposition once.
  *
  * @param a - Square matrix
  * @returns Inverse matrix
  */
 export function inv(a: ArrayStorage): ArrayStorage {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`inv: input must be at least 2D, got ${a.ndim}D`);
   }
+
+  const isComplex = isComplexDType(a.dtype);
 
   // Batch case: ndim > 2 → apply inv to each 2D slice
   if (a.ndim > 2) {
@@ -3725,8 +4113,38 @@ export function inv(a: ArrayStorage): ArrayStorage {
       throw new Error(`inv: last 2 dimensions must be square, got ${m2}x${n}`);
     }
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
+
+    if (isComplex) {
+      const outDtype = a.dtype;
+      const result = ArrayStorage.zeros(Array.from(a.shape), outDtype);
+      for (let bi = 0; bi < batchSize; bi++) {
+        const batchIdx: number[] = [];
+        let rem = bi;
+        for (let d = batchShape.length - 1; d >= 0; d--) {
+          batchIdx[d] = rem % batchShape[d]!;
+          rem = Math.floor(rem / batchShape[d]!);
+        }
+        const slice = ArrayStorage.zeros([n, n], outDtype);
+        for (let i = 0; i < n; i++) {
+          for (let j = 0; j < n; j++) {
+            slice.set([i, j], a.get(...batchIdx, i, j));
+          }
+        }
+        const invSlice = inv(slice);
+        for (let i = 0; i < n; i++) {
+          for (let j = 0; j < n; j++) {
+            result.set([...batchIdx, i, j], invSlice.get(i, j));
+          }
+        }
+        slice.dispose();
+        invSlice.dispose();
+      }
+      return result;
+    }
+
     const aData = toContiguousFloat64(a);
-    const resultData = new Float64Array(batchSize * n * n);
+    const result = ArrayStorage.empty(Array.from(a.shape), 'float64');
+    const resultData = result.data as Float64Array;
 
     for (let bi = 0; bi < batchSize; bi++) {
       const off = bi * n * n;
@@ -3736,8 +4154,10 @@ export function inv(a: ArrayStorage): ArrayStorage {
       for (let i = 0; i < n * n; i++) {
         resultData[off + i] = invData[i]!;
       }
+      slice.dispose();
+      invSlice.dispose();
     }
-    return ArrayStorage.fromData(resultData, Array.from(a.shape), 'float64');
+    return result;
   }
 
   const [m, n] = a.shape;
@@ -3747,20 +4167,39 @@ export function inv(a: ArrayStorage): ArrayStorage {
 
   const size = m!;
 
-  // Do LU decomposition once
+  if (isComplex) {
+    return invComplex(a, size);
+  }
+
+  // WASM fast path for f64/f32
+  if (a.dtype === 'float64' || a.dtype === 'float32') {
+    const factored = wasmLuFactor(a);
+    if (factored) {
+      const { lu: wasmLu, piv: wasmPiv } = factored;
+      // Check for singularity: any zero on the LU diagonal
+      const luData = wasmLu.data as Float64Array | Float32Array;
+      for (let i = 0; i < size; i++) {
+        if (Math.abs(luData[i * size + i]!) < 1e-15) {
+          wasmLu.dispose();
+          throw new Error('inv: singular matrix');
+        }
+      }
+      const result = wasmLuInv(wasmLu, wasmPiv, a.dtype);
+      wasmLu.dispose();
+      if (result) return result;
+    }
+  }
+
+  // JS fallback
   const { lu, piv } = luDecomposition(a);
   const luData = lu.data as Float64Array;
 
-  // Solve A @ X = I for all columns at once
   const result = ArrayStorage.zeros([size, size], 'float64');
   const resultData = result.data as Float64Array;
 
-  // Process each column of the identity matrix
   for (let col = 0; col < size; col++) {
-    // Forward substitution for column col (L @ y = P @ e_col)
     const y = new Float64Array(size);
     for (let i = 0; i < size; i++) {
-      // e_col[piv[i]] is 1 if piv[i] === col, else 0
       let sum = piv[i] === col ? 1 : 0;
       for (let j = 0; j < i; j++) {
         sum -= luData[i * size + j]! * y[j]!;
@@ -3768,7 +4207,6 @@ export function inv(a: ArrayStorage): ArrayStorage {
       y[i] = sum;
     }
 
-    // Back substitution (U @ x = y)
     for (let i = size - 1; i >= 0; i--) {
       let sum = y[i]!;
       for (let j = i + 1; j < size; j++) {
@@ -3782,6 +4220,80 @@ export function inv(a: ArrayStorage): ArrayStorage {
     }
   }
 
+  lu.dispose();
+  return result;
+}
+
+/**
+ * Complex matrix inverse via LU decomposition.
+ * Forward/back substitution using interleaved complex data.
+ * TODO: move this to WASM
+ */
+function invComplex(a: ArrayStorage, size: number): ArrayStorage {
+  const { lu, piv } = luDecomposition(a);
+  const luData = lu.data as Float64Array; // interleaved [re, im, ...]
+
+  // Check singularity
+  for (let i = 0; i < size; i++) {
+    const idx = (i * size + i) * 2;
+    const mag2 = luData[idx]! * luData[idx]! + luData[idx + 1]! * luData[idx + 1]!;
+    if (mag2 < 1e-30) {
+      lu.dispose();
+      throw new Error('inv: singular matrix');
+    }
+  }
+
+  const outDtype = a.dtype === 'complex64' ? 'complex64' : 'complex128';
+  const result = ArrayStorage.zeros([size, size], outDtype);
+  const resultData = result.data as Float64Array;
+
+  // For each column of the identity matrix
+  for (let col = 0; col < size; col++) {
+    // y = forward substitution: L * y = P * e_col
+    const yRe = new Float64Array(size);
+    const yIm = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      let sRe = piv[i] === col ? 1 : 0;
+      let sIm = 0;
+      for (let j = 0; j < i; j++) {
+        const lIdx = (i * size + j) * 2;
+        const lRe = luData[lIdx]!;
+        const lIm = luData[lIdx + 1]!;
+        // s -= L[i,j] * y[j]
+        sRe -= lRe * yRe[j]! - lIm * yIm[j]!;
+        sIm -= lRe * yIm[j]! + lIm * yRe[j]!;
+      }
+      yRe[i] = sRe;
+      yIm[i] = sIm;
+    }
+
+    // x = back substitution: U * x = y
+    for (let i = size - 1; i >= 0; i--) {
+      let sRe = yRe[i]!;
+      let sIm = yIm[i]!;
+      for (let j = i + 1; j < size; j++) {
+        const uIdx = (i * size + j) * 2;
+        const uRe = luData[uIdx]!;
+        const uIm = luData[uIdx + 1]!;
+        const rIdx = (j * size + col) * 2;
+        const xRe = resultData[rIdx]!;
+        const xIm = resultData[rIdx + 1]!;
+        // s -= U[i,j] * result[j,col]
+        sRe -= uRe * xRe - uIm * xIm;
+        sIm -= uRe * xIm + uIm * xRe;
+      }
+      // result[i,col] = s / U[i,i]
+      const dIdx = (i * size + i) * 2;
+      const dRe = luData[dIdx]!;
+      const dIm = luData[dIdx + 1]!;
+      const dMag2 = dRe * dRe + dIm * dIm;
+      const rIdx = (i * size + col) * 2;
+      resultData[rIdx] = (sRe * dRe + sIm * dIm) / dMag2;
+      resultData[rIdx + 1] = (sIm * dRe - sRe * dIm) / dMag2;
+    }
+  }
+
+  lu.dispose();
   return result;
 }
 
@@ -3795,44 +4307,129 @@ export function inv(a: ArrayStorage): ArrayStorage {
 function solveVector(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
   const [m] = a.shape;
   const size = m!;
+  const isComplex = isComplexDType(a.dtype) || isComplexDType(b.dtype);
+
+  if (isComplex) {
+    return solveVectorComplex(a, b, size);
+  }
 
   // LU decomposition
   const { lu, piv } = luDecomposition(a);
-  const luData = lu.data as Float64Array;
-  const bData = b.data;
+  try {
+    const luData = lu.data as Float64Array;
+    const bData = b.data;
 
-  // Apply permutation to b - direct array access
-  const pb = new Float64Array(size);
-  for (let i = 0; i < size; i++) {
-    pb[i] = Number(bData[piv[i]!]);
-  }
-
-  // Forward substitution (L @ y = Pb) - direct array access
-  const y = new Float64Array(size);
-  for (let i = 0; i < size; i++) {
-    let sum = pb[i]!;
-    for (let j = 0; j < i; j++) {
-      sum -= luData[i * size + j]! * y[j]!;
+    // Apply permutation to b - direct array access
+    const pb = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      pb[i] = Number(bData[piv[i]!]);
     }
-    y[i] = sum;
-  }
 
-  // Back substitution (U @ x = y) - direct array access
-  const x = ArrayStorage.zeros([size], 'float64');
-  const xData = x.data as Float64Array;
-  for (let i = size - 1; i >= 0; i--) {
-    let sum = y[i]!;
-    for (let j = i + 1; j < size; j++) {
-      sum -= luData[i * size + j]! * xData[j]!;
+    // Forward substitution (L @ y = Pb) - direct array access
+    const y = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      let sum = pb[i]!;
+      for (let j = 0; j < i; j++) {
+        sum -= luData[i * size + j]! * y[j]!;
+      }
+      y[i] = sum;
     }
-    const diag = luData[i * size + i]!;
-    if (Math.abs(diag) < 1e-15) {
-      throw new Error('solve: singular matrix');
-    }
-    xData[i] = sum / diag;
-  }
 
-  return x;
+    // Back substitution (U @ x = y) - direct array access
+    const x = ArrayStorage.zeros([size], 'float64');
+    const xData = x.data as Float64Array;
+    for (let i = size - 1; i >= 0; i--) {
+      let sum = y[i]!;
+      for (let j = i + 1; j < size; j++) {
+        sum -= luData[i * size + j]! * xData[j]!;
+      }
+      const diag = luData[i * size + i]!;
+      if (Math.abs(diag) < 1e-15) {
+        throw new Error('solve: singular matrix');
+      }
+      xData[i] = sum / diag;
+    }
+
+    return x;
+  } finally {
+    lu.dispose();
+  }
+}
+
+/**
+ * Complex vector solve: A @ x = b using LU decomposition.
+ */
+function solveVectorComplex(a: ArrayStorage, b: ArrayStorage, size: number): ArrayStorage {
+  const { lu, piv } = luDecomposition(a);
+  try {
+    const luData = lu.data as Float64Array;
+
+    // Apply permutation to b
+    const pbRe = new Float64Array(size);
+    const pbIm = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      const val = b.get(piv[i]!);
+      if (val instanceof Complex) {
+        pbRe[i] = val.re;
+        pbIm[i] = val.im;
+      } else {
+        pbRe[i] = Number(val);
+        pbIm[i] = 0;
+      }
+    }
+
+    // Forward substitution (L @ y = Pb)
+    const yRe = new Float64Array(size);
+    const yIm = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      let sRe = pbRe[i]!;
+      let sIm = pbIm[i]!;
+      for (let j = 0; j < i; j++) {
+        const lIdx = (i * size + j) * 2;
+        const lRe = luData[lIdx]!;
+        const lIm = luData[lIdx + 1]!;
+        sRe -= lRe * yRe[j]! - lIm * yIm[j]!;
+        sIm -= lRe * yIm[j]! + lIm * yRe[j]!;
+      }
+      yRe[i] = sRe;
+      yIm[i] = sIm;
+    }
+
+    // Back substitution (U @ x = y)
+    const outDtype = isComplexDType(a.dtype)
+      ? a.dtype
+      : isComplexDType(b.dtype)
+        ? b.dtype
+        : 'complex128';
+    const x = ArrayStorage.zeros([size], outDtype);
+    const xData = x.data as Float64Array;
+    for (let i = size - 1; i >= 0; i--) {
+      let sRe = yRe[i]!;
+      let sIm = yIm[i]!;
+      for (let j = i + 1; j < size; j++) {
+        const uIdx = (i * size + j) * 2;
+        const uRe = luData[uIdx]!;
+        const uIm = luData[uIdx + 1]!;
+        const xjRe = xData[j * 2]!;
+        const xjIm = xData[j * 2 + 1]!;
+        sRe -= uRe * xjRe - uIm * xjIm;
+        sIm -= uRe * xjIm + uIm * xjRe;
+      }
+      const dIdx = (i * size + i) * 2;
+      const dRe = luData[dIdx]!;
+      const dIm = luData[dIdx + 1]!;
+      const dMag2 = dRe * dRe + dIm * dIm;
+      if (dMag2 < 1e-30) {
+        throw new Error('solve: singular matrix');
+      }
+      xData[i * 2] = (sRe * dRe + sIm * dIm) / dMag2;
+      xData[i * 2 + 1] = (sIm * dRe - sRe * dIm) / dMag2;
+    }
+
+    return x;
+  } finally {
+    lu.dispose();
+  }
 }
 
 /**
@@ -3843,6 +4440,7 @@ function solveVector(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
  * @returns Solution x with same shape as b
  */
 export function solve(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
+  throwIfFloat16(a.dtype);
   if (a.ndim !== 2) {
     throw new Error(`solve: coefficient matrix must be 2D, got ${a.ndim}D`);
   }
@@ -3854,6 +4452,69 @@ export function solve(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
 
   const size = m!;
 
+  // WASM fast path: factor once, solve all columns
+  if ((a.dtype === 'float64' || a.dtype === 'float32') && b.isCContiguous) {
+    const factored = wasmLuFactor(a);
+    if (factored) {
+      const { lu: wasmLu, piv: wasmPiv } = factored;
+      const workDtype = a.dtype;
+
+      if (b.ndim === 1) {
+        if (b.shape[0] !== size) {
+          wasmLu.dispose();
+          throw new Error(`solve: incompatible shapes (${m},${n}) and (${b.shape[0]},)`);
+        }
+        const bConverted =
+          b.dtype === workDtype
+            ? b
+            : ArrayStorage.fromData(
+                new (workDtype === 'float32' ? Float32Array : Float64Array)(
+                  Array.from({ length: size }, (_, i) => Number(b.iget(i)))
+                ),
+                [size],
+                workDtype
+              );
+        const result = wasmLuSolve(wasmLu, wasmPiv, bConverted, workDtype);
+        wasmLu.dispose();
+        if (bConverted !== b) bConverted.dispose();
+        if (result) return result;
+      }
+
+      if (b.ndim === 2) {
+        if (b.shape[0] !== size) {
+          wasmLu.dispose();
+          throw new Error(
+            `solve: incompatible shapes (${m},${n}) and (${b.shape[0]},${b.shape[1]})`
+          );
+        }
+        const k = b.shape[1]!;
+        const Ctor = workDtype === 'float32' ? Float32Array : Float64Array;
+        const result = ArrayStorage.empty([size, k], workDtype);
+        const resultData = result.data as Float64Array | Float32Array;
+        const bData = b.data;
+
+        for (let j = 0; j < k; j++) {
+          // Extract column j into contiguous vector
+          const col = new Ctor(size);
+          for (let i = 0; i < size; i++) col[i] = Number(bData[b.offset + i * k + j]);
+          const colStorage = ArrayStorage.fromData(col, [size], workDtype);
+          const xCol = wasmLuSolve(wasmLu, wasmPiv, colStorage, workDtype);
+          colStorage.dispose();
+          if (xCol) {
+            const xData = xCol.data as Float64Array | Float32Array;
+            for (let i = 0; i < size; i++) resultData[i * k + j] = xData[i]!;
+            xCol.dispose();
+          }
+        }
+        wasmLu.dispose();
+        return result;
+      }
+
+      wasmLu.dispose();
+    }
+  }
+
+  // JS fallback
   if (b.ndim === 1) {
     if (b.shape[0] !== size) {
       throw new Error(`solve: incompatible shapes (${m},${n}) and (${b.shape[0]},)`);
@@ -3866,24 +4527,26 @@ export function solve(a: ArrayStorage, b: ArrayStorage): ArrayStorage {
       throw new Error(`solve: incompatible shapes (${m},${n}) and (${b.shape[0]},${b.shape[1]})`);
     }
 
+    const isComplex = isComplexDType(a.dtype) || isComplexDType(b.dtype);
     const k = b.shape[1]!;
-    const result = ArrayStorage.zeros([size, k], 'float64');
+    const outDtype = isComplex ? (isComplexDType(a.dtype) ? a.dtype : b.dtype) : 'float64';
+    const result = ArrayStorage.zeros([size, k], outDtype);
 
-    // Solve for each column
     for (let j = 0; j < k; j++) {
-      // Extract column j of b
-      const bCol = ArrayStorage.zeros([size], 'float64');
+      const bColDtype = isComplexDType(b.dtype) ? b.dtype : isComplex ? 'complex128' : 'float64';
+      const bCol = ArrayStorage.zeros([size], bColDtype);
       for (let i = 0; i < size; i++) {
-        bCol.set([i], Number(b.get(i, j)));
+        bCol.set([i], b.get(i, j));
       }
 
-      // Solve
       const xCol = solveVector(a, bCol);
 
-      // Copy to result
       for (let i = 0; i < size; i++) {
-        result.set([i, j], Number(xCol.get(i)));
+        result.set([i, j], xCol.get(i));
       }
+
+      bCol.dispose();
+      xCol.dispose();
     }
 
     return result;
@@ -3905,28 +4568,13 @@ export function lstsq(
   b: ArrayStorage,
   rcond: number | null = null
 ): { x: ArrayStorage; residuals: ArrayStorage; rank: number; s: ArrayStorage } {
+  throwIfFloat16(a.dtype);
   if (a.ndim !== 2) {
     throw new Error(`lstsq: coefficient matrix must be 2D, got ${a.ndim}D`);
   }
 
   const [m, n] = a.shape;
-
-  // Use SVD to solve least squares
-  const { u, s, vt } = svdFull(a);
   const k = Math.min(m!, n!);
-
-  // Determine rcond
-  const threshold = rcond ?? Math.max(m!, n!) * Number.EPSILON;
-  const maxSigma = Number(s.get(0));
-  const cutoff = maxSigma * threshold;
-
-  // Compute effective rank
-  let rank = 0;
-  for (let i = 0; i < k; i++) {
-    if (Number(s.get(i)) > cutoff) {
-      rank++;
-    }
-  }
 
   // Handle 1D b
   const b2D = b.ndim === 1 ? shapeOps.reshape(b, [b.size, 1]) : b;
@@ -3936,57 +4584,84 @@ export function lstsq(
     throw new Error(`lstsq: incompatible shapes (${m},${n}) and (${b.shape.join(',')})`);
   }
 
-  // Compute x = V @ S^+ @ U^T @ b
-  // where S^+ is pseudoinverse of S (1/s for s > cutoff, 0 otherwise)
-  const x = ArrayStorage.zeros([n!, nrhs], 'float64');
+  // SVD for singular values, rank, and x computation
+  const { u, s, vt } = svdFull(a);
+  try {
+    const sData = s.data as Float64Array;
+    const uData = u.data as Float64Array;
+    const vtData = vt.data as Float64Array;
 
-  for (let j = 0; j < nrhs; j++) {
-    // Compute U^T @ b[:, j]
-    const utb: number[] = new Array(m!).fill(0);
-    for (let i = 0; i < m!; i++) {
-      for (let l = 0; l < m!; l++) {
-        utb[i]! += Number(u.get(l, i)) * Number(b2D.get(l, j));
-      }
+    // Determine rcond and rank
+    const threshold = rcond ?? Math.max(m!, n!) * Number.EPSILON;
+    const maxSigma = sData[0]!;
+    const cutoff = maxSigma * threshold;
+    let rank = 0;
+    for (let i = 0; i < k; i++) {
+      if (sData[i]! > cutoff) rank++;
     }
 
-    // Apply S^+ and V
-    for (let i = 0; i < n!; i++) {
-      let sum = 0;
-      for (let l = 0; l < k; l++) {
-        const sigma = Number(s.get(l));
-        if (sigma > cutoff) {
-          sum += (Number(vt.get(l, i)) * utb[l]!) / sigma;
+    // Compute x = V @ S^+ @ U^T @ b using WASM matmul
+    // Build (V @ S^+) as n×k matrix, U^T as k×m, then matmul chains
+    const vsInv = ArrayStorage.zeros([n!, k], 'float64');
+    const vsInvData = vsInv.data as Float64Array;
+    for (let l = 0; l < k; l++) {
+      const sigma = sData[l]!;
+      if (sigma > cutoff) {
+        const invSigma = 1.0 / sigma;
+        for (let i = 0; i < n!; i++) {
+          vsInvData[i * k + l] = vtData[l * n! + i]! * invSigma;
         }
       }
-      x.set([i, j], sum);
     }
-  }
 
-  // Compute residuals if m > n (overdetermined)
-  let residuals: ArrayStorage;
-  if (m! > n!) {
-    residuals = ArrayStorage.zeros([nrhs], 'float64');
-    for (let j = 0; j < nrhs; j++) {
-      // Compute ||A @ x[:, j] - b[:, j]||^2
-      let resSum = 0;
-      for (let i = 0; i < m!; i++) {
-        let axij = 0;
-        for (let l = 0; l < n!; l++) {
-          axij += Number(a.get(i, l)) * Number(x.get(l, j));
-        }
-        const diff = axij - Number(b2D.get(i, j));
-        resSum += diff * diff;
+    // U^T truncated: k × m
+    const ut = ArrayStorage.empty([k, m!], 'float64');
+    const utData = ut.data as Float64Array;
+    for (let l = 0; l < k; l++) {
+      for (let j = 0; j < m!; j++) {
+        utData[l * m! + j] = uData[j * m! + l]!;
       }
-      residuals.set([j], resSum);
     }
-  } else {
-    residuals = ArrayStorage.zeros([0], 'float64');
+
+    // x = (V @ S^+) @ (U^T @ b) via two WASM matmuls
+    const utb = wasmMatmul(ut, b2D) ?? matmul2D(ut, b2D); // k × nrhs
+    let x: ArrayStorage = wasmMatmul(vsInv, utb) ?? matmul2D(vsInv, utb); // n × nrhs
+    vsInv.dispose();
+    ut.dispose();
+    utb.dispose();
+
+    // Compute residuals if m > n (overdetermined) and full rank
+    let residuals: ArrayStorage;
+    if (m! > n! && rank === n!) {
+      residuals = ArrayStorage.empty([nrhs], 'float64');
+      const resArr = residuals.data as Float64Array;
+      const xForMul = b.ndim === 1 ? shapeOps.reshape(x, [n!, 1]) : x;
+      const ax = wasmMatmul(a, xForMul) ?? matmul2D(a, xForMul);
+      if (xForMul !== x) xForMul.dispose();
+      const axData = ax.data as Float64Array;
+      for (let j = 0; j < nrhs; j++) {
+        let resSum = 0;
+        for (let i = 0; i < m!; i++) {
+          const diff = axData[i * nrhs + j]! - Number(b2D.iget(i * nrhs + j));
+          resSum += diff * diff;
+        }
+        resArr[j] = resSum;
+      }
+      ax.dispose();
+    } else {
+      residuals = ArrayStorage.zeros([0], 'float64');
+    }
+
+    // Reshape x if b was 1D
+    const xResult = b.ndim === 1 ? shapeOps.reshape(x, [n!]) : x;
+    if (xResult !== x) x.dispose();
+
+    if (b2D !== b) b2D.dispose();
+    return { x: xResult, residuals, rank, s };
+  } finally {
+    u.dispose();
+    vt.dispose();
   }
-
-  // Reshape x if b was 1D
-  const xResult = b.ndim === 1 ? shapeOps.reshape(x, [n!]) : x;
-
-  return { x: xResult, residuals, rank, s };
 }
 
 /**
@@ -3997,6 +4672,7 @@ export function lstsq(
  * @returns Condition number
  */
 export function cond(a: ArrayStorage, p: number | 'fro' | 'nuc' = 2): number {
+  throwIfFloat16(a.dtype);
   if (a.ndim !== 2) {
     throw new Error(`cond: input must be 2D, got ${a.ndim}D`);
   }
@@ -4004,16 +4680,20 @@ export function cond(a: ArrayStorage, p: number | 'fro' | 'nuc' = 2): number {
   const [m, n] = a.shape;
 
   if (p === 2 || p === -2) {
-    // Condition number from singular values
-    const { s } = svdFull(a);
-    const k = Math.min(m!, n!);
-    const maxS = Number(s.get(0));
-    const minS = Number(s.get(k - 1));
+    // Condition number from singular values (values only — no U/V needed)
+    const s = svdvals(a);
+    try {
+      const k = Math.min(m!, n!);
+      const maxS = Number(s.get(0));
+      const minS = Number(s.get(k - 1));
 
-    if (p === 2) {
-      return minS > 0 ? maxS / minS : Infinity;
-    } else {
-      return maxS > 0 ? minS / maxS : 0;
+      if (p === 2) {
+        return minS > 0 ? maxS / minS : Infinity;
+      } else {
+        return maxS > 0 ? minS / maxS : 0;
+      }
+    } finally {
+      s.dispose();
     }
   }
 
@@ -4024,9 +4704,12 @@ export function cond(a: ArrayStorage, p: number | 'fro' | 'nuc' = 2): number {
 
   const normA = matrix_norm(a, p as 'fro' | number) as number;
   const invA = inv(a);
-  const normInvA = matrix_norm(invA, p as 'fro' | number) as number;
-
-  return normA * normInvA;
+  try {
+    const normInvA = matrix_norm(invA, p as 'fro' | number) as number;
+    return normA * normInvA;
+  } finally {
+    invA.dispose();
+  }
 }
 
 /**
@@ -4037,13 +4720,14 @@ export function cond(a: ArrayStorage, p: number | 'fro' | 'nuc' = 2): number {
  * @returns Matrix rank
  */
 export function matrix_rank(a: ArrayStorage, tol?: number): number {
+  throwIfFloat16(a.dtype);
   if (a.ndim === 0) {
-    return Number(a.get()) !== 0 ? 1 : 0;
+    return absValue(a.get()) !== 0 ? 1 : 0;
   }
 
   if (a.ndim === 1) {
     for (let i = 0; i < a.size; i++) {
-      if (Number(a.get(i)) !== 0) return 1;
+      if (absValue(a.get(i)) !== 0) return 1;
     }
     return 0;
   }
@@ -4052,20 +4736,24 @@ export function matrix_rank(a: ArrayStorage, tol?: number): number {
     throw new Error(`matrix_rank: input must be at most 2D, got ${a.ndim}D`);
   }
 
-  const { s } = svdFull(a);
-  const maxS = Number(s.get(0));
+  const s = svdvals(a);
+  try {
+    const maxS = Number(s.get(0));
 
-  // Default tolerance
-  const threshold = tol ?? maxS * Math.max(a.shape[0]!, a.shape[1]!) * Number.EPSILON;
+    // Default tolerance
+    const threshold = tol ?? maxS * Math.max(a.shape[0]!, a.shape[1]!) * Number.EPSILON;
 
-  let rank = 0;
-  for (let i = 0; i < s.size; i++) {
-    if (Number(s.get(i)) > threshold) {
-      rank++;
+    let rank = 0;
+    for (let i = 0; i < s.size; i++) {
+      if (Number(s.get(i)) > threshold) {
+        rank++;
+      }
     }
-  }
 
-  return rank;
+    return rank;
+  } finally {
+    s.dispose();
+  }
 }
 
 /**
@@ -4091,11 +4779,23 @@ export function matrix_power(a: ArrayStorage, n: number): ArrayStorage {
     throw new Error('matrix_power: exponent must be an integer');
   }
 
+  // Preserve complex/bigint/float32 dtypes; all other integer types upcast to float64
+  const isComplex = isComplexDType(a.dtype);
+  const isBigInt = isBigIntDType(a.dtype);
+  const outDtype = isComplex
+    ? a.dtype
+    : a.dtype === 'float32'
+      ? 'float32'
+      : isBigInt
+        ? a.dtype
+        : 'float64';
+  const one: number | bigint | Complex = isComplex ? new Complex(1, 0) : isBigInt ? 1n : 1;
+
   // Handle n = 0: return identity
   if (n === 0) {
-    const result = ArrayStorage.zeros([size, size], 'float64');
+    const result = ArrayStorage.zeros([size, size], outDtype);
     for (let i = 0; i < size; i++) {
-      result.set([i, i], 1);
+      result.set([i, i], one);
     }
     return result;
   }
@@ -4109,27 +4809,44 @@ export function matrix_power(a: ArrayStorage, n: number): ArrayStorage {
   }
 
   // Use binary exponentiation
-  let result = ArrayStorage.zeros([size, size], 'float64');
+  let result = ArrayStorage.zeros([size, size], outDtype);
   for (let i = 0; i < size; i++) {
-    result.set([i, i], 1);
+    result.set([i, i], one);
   }
 
-  let current = ArrayStorage.zeros([size, size], 'float64');
-  for (let i = 0; i < size; i++) {
-    for (let j = 0; j < size; j++) {
-      current.set([i, j], Number(base.get(i, j)));
+  // Copy base data
+  let current: ArrayStorage;
+  if (base.isCContiguous && base.dtype === outDtype) {
+    current = base.copy();
+  } else {
+    current = ArrayStorage.zeros([size, size], outDtype);
+    for (let i = 0; i < size; i++) {
+      for (let j = 0; j < size; j++) {
+        current.set([i, j], base.get(i, j));
+      }
     }
   }
 
-  while (power > 0) {
-    if (power & 1) {
-      result = matmul(result, current);
+  try {
+    while (power > 0) {
+      if (power & 1) {
+        const oldResult = result;
+        result = matmul(result, current);
+        oldResult.dispose();
+      }
+      power >>= 1;
+      if (power) {
+        const oldCurrent = current;
+        current = matmul(current, current);
+        oldCurrent.dispose();
+      }
     }
-    current = matmul(current, current);
-    power >>= 1;
-  }
 
-  return result;
+    return result;
+  } finally {
+    current.dispose();
+    if (n < 0) base.dispose(); // base was created by inv()
+  }
 }
 
 /**
@@ -4140,6 +4857,7 @@ export function matrix_power(a: ArrayStorage, n: number): ArrayStorage {
  * @returns Pseudo-inverse of a
  */
 export function pinv(a: ArrayStorage, rcond: number = 1e-15): ArrayStorage {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`pinv: input must be at least 2D, got ${a.ndim}D`);
   }
@@ -4149,43 +4867,70 @@ export function pinv(a: ArrayStorage, rcond: number = 1e-15): ArrayStorage {
     const m2 = a.shape[a.ndim - 2]!;
     const n2 = a.shape[a.ndim - 1]!;
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const resultData = new Float64Array(batchSize * n2 * m2);
+    const result = ArrayStorage.empty([...batchShape, n2, m2], 'float64');
+    const resultData = result.data as Float64Array;
     const aData = toContiguousFloat64(a);
     for (let bi = 0; bi < batchSize; bi++) {
       const off = bi * m2 * n2;
       const slice = ArrayStorage.fromData(aData.slice(off, off + m2 * n2), [m2, n2], 'float64');
       const r = pinv(slice, rcond);
-      resultData.set(toContiguousFloat64(r), bi * n2 * m2);
+      try {
+        resultData.set(toContiguousFloat64(r), bi * n2 * m2);
+      } finally {
+        slice.dispose();
+        r.dispose();
+      }
     }
-    return ArrayStorage.fromData(resultData, [...batchShape, n2, m2], 'float64');
+    return result;
   }
 
   const [m, n] = a.shape;
   const { u, s, vt } = svdFull(a);
-  const k = Math.min(m!, n!);
+  try {
+    const k = Math.min(m!, n!);
+    const sData = s.data as Float64Array;
 
-  // Determine cutoff
-  const maxS = Number(s.get(0));
-  const cutoff = maxS * rcond;
+    // Determine cutoff
+    const maxS = sData[0]!;
+    const cutoff = maxS * rcond;
 
-  // Compute V @ S^+ @ U^T
-  // S^+ has 1/s for s > cutoff, 0 otherwise
-  const result = ArrayStorage.zeros([n!, m!], 'float64');
-
-  for (let i = 0; i < n!; i++) {
-    for (let j = 0; j < m!; j++) {
-      let sum = 0;
-      for (let l = 0; l < k; l++) {
-        const sigma = Number(s.get(l));
-        if (sigma > cutoff) {
-          sum += (Number(vt.get(l, i)) * Number(u.get(j, l))) / sigma;
+    // Compute pinv = V^T^T @ S^+ @ U^T = (V^T transposed with S^+ scaling) @ U^T
+    // Step 1: Build S^+ @ V^T → each row l of vt scaled by 1/s[l] (or 0)
+    // Result is k × n, but we want V @ S^+ which is n × k (= vt^T with scaling)
+    const vsInv = ArrayStorage.zeros([n!, k], 'float64');
+    const vsInvData = vsInv.data as Float64Array;
+    for (let l = 0; l < k; l++) {
+      const sigma = sData[l]!;
+      if (sigma > cutoff) {
+        const invSigma = 1.0 / sigma;
+        for (let i = 0; i < n!; i++) {
+          // V @ S^+ : column l of V (= row l of vt) scaled by 1/sigma
+          vsInvData[i * k + l] = (vt.data as Float64Array)[l * n! + i]! * invSigma;
         }
       }
-      result.set([i, j], sum);
+      // else: column stays 0 (already zero-initialized)
     }
-  }
 
-  return result;
+    // Step 2: Build U^T (k × m) — take first k rows of u^T (= first k columns of u, transposed)
+    const ut = ArrayStorage.empty([k, m!], 'float64');
+    const utData = ut.data as Float64Array;
+    const uData = u.data as Float64Array;
+    for (let l = 0; l < k; l++) {
+      for (let j = 0; j < m!; j++) {
+        utData[l * m! + j] = uData[j * m! + l]!;
+      }
+    }
+
+    // Step 3: pinv = vsInv @ ut via WASM matmul (n × k) @ (k × m) → (n × m)
+    const result = wasmMatmul(vsInv, ut) ?? matmul2D(vsInv, ut);
+    vsInv.dispose();
+    ut.dispose();
+    return result;
+  } finally {
+    u.dispose();
+    s.dispose();
+    vt.dispose();
+  }
 }
 
 /**
@@ -4203,6 +4948,7 @@ export function pinv(a: ArrayStorage, rcond: number = 1e-15): ArrayStorage {
  * @returns { w, v } - Eigenvalues (real only) and eigenvector matrix
  */
 export function eig(a: ArrayStorage): { w: ArrayStorage; v: ArrayStorage } {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`eig: input must be at least 2D, got ${a.ndim}D`);
   }
@@ -4213,19 +4959,25 @@ export function eig(a: ArrayStorage): { w: ArrayStorage; v: ArrayStorage } {
     const m2 = a.shape[a.ndim - 2]!;
     if (m2 !== n) throw new Error(`eig: last 2 dimensions must be square, got ${m2}x${n}`);
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const wData = new Float64Array(batchSize * n);
-    const vData = new Float64Array(batchSize * n * n);
-    const aData = toContiguousFloat64(a);
+    const wResult = ArrayStorage.empty([...batchShape, n], 'float64');
+    const vResult = ArrayStorage.empty([...batchShape, n, n], 'float64');
+    const wData = wResult.data as Float64Array;
+    const vData = vResult.data as Float64Array;
     for (let bi = 0; bi < batchSize; bi++) {
-      const off = bi * n * n;
-      const slice = ArrayStorage.fromData(aData.slice(off, off + n * n), [n, n], 'float64');
+      const bIdx = flatToBatchMultiIndex(bi, batchShape);
+      const slice = ArrayStorage.zeros([n, n], 'float64');
+      for (let i = 0; i < n; i++)
+        for (let j = 0; j < n; j++) slice.set([i, j], realPart(a.get(...bIdx, i, j)));
       const { w, v } = eig(slice);
       wData.set(toContiguousFloat64(w), bi * n);
-      vData.set(toContiguousFloat64(v), off);
+      vData.set(toContiguousFloat64(v), bi * n * n);
+      slice.dispose();
+      w.dispose();
+      v.dispose();
     }
     return {
-      w: ArrayStorage.fromData(wData, [...batchShape, n], 'float64'),
-      v: ArrayStorage.fromData(vData, [...batchShape, n, n], 'float64'),
+      w: wResult,
+      v: vResult,
     };
   }
 
@@ -4236,11 +4988,11 @@ export function eig(a: ArrayStorage): { w: ArrayStorage; v: ArrayStorage } {
 
   const size = m!;
 
-  // Check if symmetric
+  // Check if symmetric (or Hermitian for complex)
   let isSymmetric = true;
   outer: for (let i = 0; i < size; i++) {
     for (let j = i + 1; j < size; j++) {
-      if (Math.abs(Number(a.get(i, j)) - Number(a.get(j, i))) > 1e-10) {
+      if (Math.abs(realPart(a.get(i, j)) - realPart(a.get(j, i))) > 1e-10) {
         isSymmetric = false;
         break outer;
       }
@@ -4307,11 +5059,11 @@ function qrEigendecomposition(a: ArrayStorage): {
   const maxIter = 1000;
   const tol = 1e-10;
 
-  // Copy matrix
+  // Copy matrix (extract real parts for complex input)
   let A = ArrayStorage.zeros([n, n], 'float64');
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < n; j++) {
-      A.set([i, j], Number(a.get(i, j)));
+      A.set([i, j], realPart(a.get(i, j)));
     }
   }
 
@@ -4390,6 +5142,7 @@ function qrEigendecomposition(a: ArrayStorage): {
  * @returns { w, v } - Eigenvalues (sorted ascending) and eigenvector matrix
  */
 export function eigh(a: ArrayStorage, UPLO: 'L' | 'U' = 'L'): { w: ArrayStorage; v: ArrayStorage } {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`eigh: input must be at least 2D, got ${a.ndim}D`);
   }
@@ -4400,19 +5153,25 @@ export function eigh(a: ArrayStorage, UPLO: 'L' | 'U' = 'L'): { w: ArrayStorage;
     const m2 = a.shape[a.ndim - 2]!;
     if (m2 !== n) throw new Error(`eigh: last 2 dimensions must be square, got ${m2}x${n}`);
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const wData = new Float64Array(batchSize * n);
-    const vData = new Float64Array(batchSize * n * n);
-    const aData = toContiguousFloat64(a);
+    const wResult = ArrayStorage.empty([...batchShape, n], 'float64');
+    const vResult = ArrayStorage.empty([...batchShape, n, n], 'float64');
+    const wData = wResult.data as Float64Array;
+    const vData = vResult.data as Float64Array;
     for (let bi = 0; bi < batchSize; bi++) {
-      const off = bi * n * n;
-      const slice = ArrayStorage.fromData(aData.slice(off, off + n * n), [n, n], 'float64');
+      const bIdx = flatToBatchMultiIndex(bi, batchShape);
+      const slice = ArrayStorage.zeros([n, n], 'float64');
+      for (let i = 0; i < n; i++)
+        for (let j = 0; j < n; j++) slice.set([i, j], realPart(a.get(...bIdx, i, j)));
       const { w, v } = eigh(slice, UPLO);
       wData.set(toContiguousFloat64(w), bi * n);
-      vData.set(toContiguousFloat64(v), off);
+      vData.set(toContiguousFloat64(v), bi * n * n);
+      slice.dispose();
+      w.dispose();
+      v.dispose();
     }
     return {
-      w: ArrayStorage.fromData(wData, [...batchShape, n], 'float64'),
-      v: ArrayStorage.fromData(vData, [...batchShape, n, n], 'float64'),
+      w: wResult,
+      v: vResult,
     };
   }
 
@@ -4424,18 +5183,21 @@ export function eigh(a: ArrayStorage, UPLO: 'L' | 'U' = 'L'): { w: ArrayStorage;
   const size = m!;
 
   // Symmetrize the matrix using specified triangle
+  // TODO: complex Hermitian eigendecomp (Lanczos/complex Jacobi); currently extracts real parts only
   const sym = ArrayStorage.zeros([size, size], 'float64');
   for (let i = 0; i < size; i++) {
     for (let j = 0; j < size; j++) {
       if (UPLO === 'L') {
         if (i >= j) {
-          sym.set([i, j], Number(a.get(i, j)));
-          sym.set([j, i], Number(a.get(i, j)));
+          const val = realPart(a.get(i, j));
+          sym.set([i, j], val);
+          sym.set([j, i], val);
         }
       } else {
         if (j >= i) {
-          sym.set([i, j], Number(a.get(i, j)));
-          sym.set([j, i], Number(a.get(i, j)));
+          const val = realPart(a.get(i, j));
+          sym.set([i, j], val);
+          sym.set([j, i], val);
         }
       }
     }
@@ -4443,6 +5205,7 @@ export function eigh(a: ArrayStorage, UPLO: 'L' | 'U' = 'L'): { w: ArrayStorage;
 
   // Use symmetric eigendecomposition
   const { values, vectors } = eigSymmetric(sym);
+  sym.dispose();
 
   // Sort by eigenvalue (ascending)
   const indices = Array.from({ length: size }, (_, i) => i);
@@ -4472,6 +5235,7 @@ export function eigh(a: ArrayStorage, UPLO: 'L' | 'U' = 'L'): { w: ArrayStorage;
  * @returns Array of eigenvalues (real only)
  */
 export function eigvals(a: ArrayStorage): ArrayStorage {
+  throwIfFloat16(a.dtype);
   const { w } = eig(a);
   return w;
 }
@@ -4488,6 +5252,7 @@ export function eigvals(a: ArrayStorage): ArrayStorage {
  * @returns Array of eigenvalues (sorted ascending)
  */
 export function eigvalsh(a: ArrayStorage, UPLO: 'L' | 'U' = 'L'): ArrayStorage {
+  throwIfFloat16(a.dtype);
   const { w } = eigh(a, UPLO);
   return w;
 }
@@ -4507,6 +5272,25 @@ export function vdot(a: ArrayStorage, b: ArrayStorage): number | bigint | Comple
   const aFlat = shapeOps.flatten(a);
   const bFlat = shapeOps.flatten(b);
 
+  try {
+    const result = vdotImpl(aFlat, bFlat, a.dtype, b.dtype);
+    // Bool: clamp to 0/1 (NumPy bool arithmetic wraps)
+    if (a.dtype === 'bool' && b.dtype === 'bool' && typeof result === 'number') {
+      return result ? 1 : 0;
+    }
+    return result;
+  } finally {
+    aFlat.dispose();
+    bFlat.dispose();
+  }
+}
+
+function vdotImpl(
+  aFlat: ArrayStorage,
+  bFlat: ArrayStorage,
+  aDtype: DType,
+  bDtype: DType
+): number | bigint | Complex {
   const aSize = aFlat.shape[0]!;
   const bSize = bFlat.shape[0]!;
 
@@ -4514,12 +5298,16 @@ export function vdot(a: ArrayStorage, b: ArrayStorage): number | bigint | Comple
     throw new Error(`vdot: arrays must have same number of elements, got ${aSize} and ${bSize}`);
   }
 
-  const isComplex = isComplexDType(a.dtype) || isComplexDType(b.dtype);
+  const isComplex = isComplexDType(aDtype) || isComplexDType(bDtype);
 
   // WASM path: real/integer types use dot kernel, complex uses conjugate kernel
   if (!isComplex) {
     const wasmResult = wasmDot1D(aFlat, bFlat);
-    if (wasmResult !== null) return wasmResult;
+    if (wasmResult !== null) {
+      // Bool: clamp to 0/1 (NumPy bool arithmetic wraps)
+      if (aDtype === 'bool' && bDtype === 'bool') return wasmResult ? 1 : 0;
+      return wasmResult;
+    }
   } else {
     const wasmResult = wasmVdotComplex(aFlat, bFlat);
     if (wasmResult !== null) return wasmResult;
@@ -4547,7 +5335,7 @@ export function vdot(a: ArrayStorage, b: ArrayStorage): number | bigint | Comple
   }
 
   // Real case
-  const vdotResultDtype = promoteDTypes(a.dtype, b.dtype);
+  const vdotResultDtype = promoteDTypes(aDtype, bDtype);
   const vdotAcc = getIntAcc(vdotResultDtype);
   if (vdotAcc) {
     vdotAcc[0] = 0;
@@ -4555,6 +5343,23 @@ export function vdot(a: ArrayStorage, b: ArrayStorage): number | bigint | Comple
       vdotAcc[0] += Number(aFlat.get(i)) * Number(bFlat.get(i));
     }
     return vdotAcc[0]!;
+  }
+  // Float16/float32 accumulator for matching NumPy precision
+  if (vdotResultDtype === 'float16' && hasFloat16) {
+    const f16 = new Float16Array(1);
+    f16[0] = 0;
+    for (let i = 0; i < aSize; i++) {
+      f16[0] += Number(aFlat.get(i)) * Number(bFlat.get(i));
+    }
+    return Number(f16[0]!);
+  }
+  if (vdotResultDtype === 'float32') {
+    const f32 = new Float32Array(1);
+    f32[0] = 0;
+    for (let i = 0; i < aSize; i++) {
+      f32[0] += Number(aFlat.get(i)) * Number(bFlat.get(i));
+    }
+    return f32[0]!;
   }
   let sum: number | bigint = 0;
   for (let i = 0; i < aSize; i++) {
@@ -4933,9 +5738,10 @@ export function vecmat(x1: ArrayStorage, x2: ArrayStorage): ArrayStorage {
     throw new Error(`vecmat: last axis of x1 (${m1}) must match second-to-last axis of x2 (${m2})`);
   }
 
-  // For simple 1D @ 2D case, use existing dot
+  // For simple 1D @ 2D case, use existing dot (conjugate x1 for complex types)
   if (x1.ndim === 1 && x2.ndim === 2) {
-    return dot(x1, x2) as ArrayStorage;
+    const x1Conj = isComplexDType(x1.dtype) ? conjStorage(x1) : x1;
+    return dot(x1Conj, x2) as ArrayStorage;
   }
 
   // General case: batch vector-matrix multiplication
@@ -5004,7 +5810,11 @@ export function vecmat(x1: ArrayStorage, x2: ArrayStorage): ArrayStorage {
         for (let i = 0; i < m1; i++) {
           const x1Idx = [...x1BatchIdx, i];
           const x2Idx = [...x2BatchIdx, i, j];
-          const x1Val = x1.get(...x1Idx);
+          let x1Val = x1.get(...x1Idx);
+          // vecmat conjugates x1 for complex types (matches NumPy)
+          if (x1Val instanceof Complex) {
+            x1Val = new Complex(x1Val.re, -x1Val.im);
+          }
           const x2Val = x2.get(...x2Idx);
           const prod = multiplyValues(x1Val, x2Val);
           if (sum instanceof Complex || prod instanceof Complex) {
@@ -5041,6 +5851,7 @@ export function slogdet(a: ArrayStorage): {
   sign: number | ArrayStorage;
   logabsdet: number | ArrayStorage;
 } {
+  throwIfFloat16(a.dtype);
   if (a.ndim < 2) {
     throw new Error(`slogdet: input must be at least 2D, got ${a.ndim}D`);
   }
@@ -5051,19 +5862,25 @@ export function slogdet(a: ArrayStorage): {
     const m2 = a.shape[a.ndim - 2]!;
     if (m2 !== n) throw new Error(`slogdet: last 2 dimensions must be square, got ${m2}x${n}`);
     const batchSize = batchShape.reduce((acc, d) => acc * d, 1);
-    const signData = new Float64Array(batchSize);
-    const logData = new Float64Array(batchSize);
+    const signResult = ArrayStorage.empty(batchShape, 'float64');
+    const logResult = ArrayStorage.empty(batchShape, 'float64');
+    const signData = signResult.data as Float64Array;
+    const logData = logResult.data as Float64Array;
     const aData = toContiguousFloat64(a);
     for (let bi = 0; bi < batchSize; bi++) {
       const off = bi * n * n;
       const slice = ArrayStorage.fromData(aData.slice(off, off + n * n), [n, n], 'float64');
-      const { sign, logabsdet } = slogdet(slice) as { sign: number; logabsdet: number };
-      signData[bi] = sign;
-      logData[bi] = logabsdet;
+      try {
+        const { sign, logabsdet } = slogdet(slice) as { sign: number; logabsdet: number };
+        signData[bi] = sign;
+        logData[bi] = logabsdet;
+      } finally {
+        slice.dispose();
+      }
     }
     return {
-      sign: ArrayStorage.fromData(signData, batchShape, 'float64'),
-      logabsdet: ArrayStorage.fromData(logData, batchShape, 'float64'),
+      sign: signResult,
+      logabsdet: logResult,
     };
   }
 
@@ -5078,26 +5895,85 @@ export function slogdet(a: ArrayStorage): {
     return { sign: 1, logabsdet: 0 }; // Empty matrix has determinant 1
   }
 
-  // LU decomposition with partial pivoting
-  const { lu, sign: pivotSign } = luDecomposition(a);
-
-  // Compute log|det| = sum of log|diag(U)| and sign
-  const luData = lu.data as Float64Array;
-  let logAbsDet = 0;
-  let sign = pivotSign;
-
-  for (let i = 0; i < size; i++) {
-    const diagVal = luData[i * size + i]!;
-    if (diagVal === 0) {
-      return { sign: 0, logabsdet: -Infinity };
+  // WASM fast path for f64/f32
+  if (a.dtype === 'float64' || a.dtype === 'float32') {
+    const factored = wasmLuFactor(a);
+    if (factored) {
+      const luData = factored.lu.data as Float64Array | Float32Array;
+      let logAbsDet = 0;
+      let sign = factored.sign;
+      for (let i = 0; i < size; i++) {
+        const diagVal = luData[i * size + i]!;
+        if (diagVal === 0) {
+          factored.lu.dispose();
+          return { sign: 0, logabsdet: -Infinity };
+        }
+        if (diagVal < 0) sign = -sign;
+        logAbsDet += Math.log(Math.abs(diagVal));
+      }
+      factored.lu.dispose();
+      return { sign, logabsdet: logAbsDet };
     }
-    if (diagVal < 0) {
-      sign = -sign;
-    }
-    logAbsDet += Math.log(Math.abs(diagVal));
   }
 
-  return { sign, logabsdet: logAbsDet };
+  // JS fallback: LU decomposition with partial pivoting
+  const { lu, sign: pivotSign } = luDecomposition(a);
+
+  try {
+    const luData = lu.data as Float64Array;
+    const isComplex = isComplexDType(lu.dtype);
+    let logAbsDet = 0;
+    let sign = pivotSign;
+
+    if (isComplex) {
+      // For complex LU, diagonal entries are complex.
+      // sign = product of (diag[i] / |diag[i]|), logabsdet = sum of log(|diag[i]|)
+      // We track sign as a complex number on the unit circle.
+      let signRe = pivotSign as number;
+      let signIm = 0;
+      for (let i = 0; i < size; i++) {
+        const idx = (i * size + i) * 2;
+        const dRe = luData[idx]!;
+        const dIm = luData[idx + 1]!;
+        const mag = Math.sqrt(dRe * dRe + dIm * dIm);
+        if (mag === 0) {
+          return { sign: 0, logabsdet: -Infinity };
+        }
+        logAbsDet += Math.log(mag);
+        // multiply sign by diag[i] / |diag[i]|
+        const uRe = dRe / mag;
+        const uIm = dIm / mag;
+        const newRe = signRe * uRe - signIm * uIm;
+        const newIm = signRe * uIm + signIm * uRe;
+        signRe = newRe;
+        signIm = newIm;
+      }
+      // For real-valued determinants (Hermitian matrices), sign should be +1 or -1
+      // For general complex, sign is on the unit circle
+      // Round to nearest integer if very close
+      if (Math.abs(signIm) < 1e-10) {
+        sign = Math.round(signRe);
+      } else {
+        // Return sign as-is (real part) - for complex det, sign concept is limited
+        sign = signRe;
+      }
+    } else {
+      for (let i = 0; i < size; i++) {
+        const diagVal = luData[i * size + i]!;
+        if (diagVal === 0) {
+          return { sign: 0, logabsdet: -Infinity };
+        }
+        if (diagVal < 0) {
+          sign = -sign;
+        }
+        logAbsDet += Math.log(Math.abs(diagVal));
+      }
+    }
+
+    return { sign, logabsdet: logAbsDet };
+  } finally {
+    lu.dispose();
+  }
 }
 
 /**
@@ -5110,7 +5986,24 @@ export function slogdet(a: ArrayStorage): {
  * @returns 1D array of singular values in descending order
  */
 export function svdvals(a: ArrayStorage): ArrayStorage {
-  // Use the existing svd function with compute_uv=false
+  throwIfFloat16(a.dtype);
+  const inputDtype = a.dtype;
+  // Fast path: Golub-Kahan (values only, no U/V)
+  const wasmResult = wasmSvdValues(a);
+  if (wasmResult) {
+    // Downcast to input dtype if needed (WASM computes in f64)
+    if (inputDtype === 'float32' && wasmResult.dtype === 'float64') {
+      const f32 = ArrayStorage.empty(Array.from(wasmResult.shape), 'float32');
+      const src = wasmResult.data as Float64Array;
+      const dst = f32.data as Float32Array;
+      for (let i = 0; i < wasmResult.size; i++) dst[i] = src[i]!;
+      wasmResult.dispose();
+      return f32;
+    }
+    return wasmResult;
+  }
+
+  // Fallback: full SVD, extract S
   const result = svd(a, true, false);
   return result as ArrayStorage;
 }
@@ -5137,9 +6030,11 @@ export function multi_dot(arrays: ArrayStorage[]): ArrayStorage {
   // For simplicity, use left-to-right order
   // A proper implementation would use dynamic programming to find optimal order
   // But for now, left-to-right is correct and reasonably efficient
-  let result = arrays[0]!;
-  for (let i = 1; i < arrays.length; i++) {
+  let result = matmul(arrays[0]!, arrays[1]!);
+  for (let i = 2; i < arrays.length; i++) {
+    const oldResult = result;
     result = matmul(result, arrays[i]!);
+    oldResult.dispose();
   }
 
   return result;
@@ -5156,6 +6051,7 @@ export function multi_dot(arrays: ArrayStorage[]): ArrayStorage {
  * @returns Tensor inverse
  */
 export function tensorinv(a: ArrayStorage, ind: number = 2): ArrayStorage {
+  throwIfFloat16(a.dtype);
   if (ind <= 0) {
     throw new Error(`tensorinv: ind must be positive, got ${ind}`);
   }
@@ -5209,6 +6105,7 @@ export function tensorsolve(
   b: ArrayStorage,
   axes?: number[] | null
 ): ArrayStorage {
+  throwIfFloat16(a.dtype);
   const aShape = a.shape;
   const bShape = b.shape;
   const aDim = a.ndim;

@@ -2,13 +2,21 @@
  * Benchmark type definitions
  */
 
-import type { DType } from '../../src/core/dtype';
+import type { DType } from '../../src/common/dtype';
 
 export interface BenchmarkSetup {
   [key: string]: {
     shape: number[];
     dtype?: DType;
-    fill?: 'zeros' | 'ones' | 'random' | 'arange' | 'complex' | 'complex_small' | 'invertible';
+    fill?:
+      | 'zeros'
+      | 'ones'
+      | 'random'
+      | 'arange'
+      | 'shuffled'
+      | 'complex'
+      | 'complex_small'
+      | 'invertible';
     value?: number;
   };
 }
@@ -33,6 +41,7 @@ export interface BenchmarkTiming {
   ops_per_sec: number; // Operations per second
   total_ops: number; // Total operations executed
   total_samples: number; // Number of timing samples taken
+  wasmUsed?: boolean; // True if a WASM/SIMD kernel was used for this operation
 }
 
 export interface BenchmarkComparison {
@@ -41,10 +50,11 @@ export interface BenchmarkComparison {
   numpy: BenchmarkTiming;
   numpyjs: BenchmarkTiming;
   ratio: number; // numpyjs / numpy (how many times slower)
+  wasmUsed?: boolean; // True if a WASM/SIMD kernel was used
 }
 
 export interface BenchmarkSummary {
-  avg_slowdown: number;
+  geo_mean: number;
   median_slowdown: number;
   best_case: number;
   worst_case: number;
@@ -79,6 +89,7 @@ export interface RuntimeComparison {
   category: string;
   numpy: BenchmarkTiming;
   runtimes: Record<string, { timing: BenchmarkTiming; ratio: number }>;
+  wasmUsed?: boolean; // True if a WASM/SIMD kernel was used
 }
 
 export interface MultiRuntimeReport {
@@ -97,6 +108,8 @@ export interface MultiRuntimeReport {
 
 export type BaselineType = 'python' | 'pyodide';
 
+export type SizeScale = 'small' | 'default' | 'large';
+
 export interface BenchmarkOptions {
   mode?: BenchmarkMode;
   category?: string;
@@ -106,4 +119,8 @@ export interface BenchmarkOptions {
   fresh?: boolean;
   pyodide?: boolean;
   spec?: string;
+  noWasm?: boolean;
+  dtypes?: string[];
+  sizeScale?: SizeScale;
+  skipNumpy?: boolean;
 }
